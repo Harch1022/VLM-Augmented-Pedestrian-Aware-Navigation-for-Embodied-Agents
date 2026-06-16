@@ -57,10 +57,32 @@ def parse_args() -> argparse.Namespace:
         help="Search for the nearest safe goal cell when the requested goal is blocked.",
     )
     parser.add_argument(
+        "--auto-adjust-start",
+        action="store_true",
+        help="Search for the nearest safe start cell when the requested start is blocked.",
+    )
+    parser.add_argument(
+        "--max-start-search-radius",
+        type=int,
+        default=20,
+        help="Maximum grid-cell radius used by --auto-adjust-start.",
+    )
+    parser.add_argument(
         "--max-goal-search-radius",
         type=int,
         default=None,
         help="Maximum grid-cell radius used by --auto-adjust-goal.",
+    )
+    parser.add_argument(
+        "--prefer-connected-goal",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prefer adjusted goals in the same free-space component as the start.",
+    )
+    parser.add_argument(
+        "--prefer-largest-free-component",
+        action="store_true",
+        help="Prefer the largest free-space component when no connected target is known.",
     )
     parser.add_argument(
         "--output-figure",
@@ -89,7 +111,12 @@ def main() -> None:
     if str(src_path) not in sys.path:
         sys.path.insert(0, str(src_path))
 
-    from planning.astar import astar_plan, find_nearest_free_goal
+    from planning.astar import (
+        astar_plan,
+        find_nearest_free_cell,
+        find_nearest_free_goal,
+        label_free_space_components,
+    )
     from planning.costmap import (
         StaticObstacle,
         WorldPoint,
@@ -150,6 +177,7 @@ def main() -> None:
         if args.max_goal_search_radius is None
         else args.max_goal_search_radius
     )
+    allow_diagonal = bool(planner_config.get("allow_diagonal", True))
     costmap = build_costmap_from_predictions(
         predictions_csv=args.predictions,
         width_cells=int(costmap_config.get("width_cells", 120)),
@@ -163,6 +191,16 @@ def main() -> None:
         pedestrian_risk_cost=int(costmap_config.get("pedestrian_risk_cost", 180)),
         hard_obstacle=hard_obstacle,
     )
+    components = label_free_space_components(
+        costmap=costmap,
+        obstacle_threshold=obstacle_threshold,
+        allow_diagonal=allow_diagonal,
+    )
+    if hard_obstacle and components.free_cell_ratio < 0.05:
+        logger.warning(
+            "Costmap is nearly fully blocked; consider reducing safety_radius or using "
+            "temporal planning."
+        )
     start_grid = costmap.world_to_grid(start)
     goal_grid = costmap.world_to_grid(goal)
     start_in_obstacle = bool(
@@ -178,62 +216,127 @@ def main() -> None:
         costmap.cost_at(goal_grid) if goal_grid is not None else costmap.obstacle_cost
     )
     adjusted_goal_grid = None
+    adjusted_start_grid = None
+    effective_start_grid = start_grid
     effective_goal_grid = goal_grid
+    start_adjusted = False
     goal_adjusted = False
+    start_adjustment_distance_grid = None
+    start_adjustment_distance_world = None
     goal_adjustment_distance_grid = None
     goal_adjustment_distance_world = None
+    initial_goal_component_id = components.component_id_at(goal_grid)
 
     if start_grid is None:
         plan = make_failed_plan("start_out_of_bounds")
     elif goal_grid is None:
         plan = make_failed_plan("goal_out_of_bounds")
     elif start_in_obstacle:
-        plan = make_failed_plan("start_in_obstacle")
-    elif goal_in_obstacle:
-        if args.auto_adjust_goal:
+        if args.auto_adjust_start:
+            required_start_component = (
+                initial_goal_component_id
+                if args.prefer_connected_goal and not goal_in_obstacle
+                else None
+            )
+            adjusted_start_grid = find_nearest_free_cell(
+                costmap=costmap,
+                target_cell=start_grid,
+                max_search_radius=args.max_start_search_radius,
+                components=components,
+                required_component_id=required_start_component,
+                prefer_largest_free_component=args.prefer_largest_free_component,
+            )
+            if adjusted_start_grid is None:
+                plan = make_failed_plan("no_free_start_nearby")
+            else:
+                effective_start_grid = adjusted_start_grid
+                start_adjusted = True
+                start_distances = compute_adjustment_distances(
+                    costmap=costmap,
+                    original_cell=start_grid,
+                    adjusted_cell=adjusted_start_grid,
+                )
+                start_adjustment_distance_grid = start_distances["grid"]
+                start_adjustment_distance_world = start_distances["world"]
+                plan = None
+        else:
+            plan = make_failed_plan("start_in_obstacle")
+    else:
+        plan = None
+
+    if plan is None:
+        start_component_id = components.component_id_at(effective_start_grid)
+        goal_component_id = components.component_id_at(effective_goal_grid)
+        should_adjust_goal = bool(
+            goal_in_obstacle
+            or (
+                args.prefer_connected_goal
+                and start_component_id is not None
+                and goal_component_id is not None
+                and start_component_id != goal_component_id
+            )
+        )
+        if should_adjust_goal and args.auto_adjust_goal:
+            required_goal_component = start_component_id if args.prefer_connected_goal else None
             adjusted_goal_grid = find_nearest_free_goal(
                 costmap=costmap,
                 original_goal=goal_grid,
                 max_search_radius=max_goal_search_radius,
+                components=components,
+                required_component_id=required_goal_component,
+                prefer_largest_free_component=args.prefer_largest_free_component,
             )
             if adjusted_goal_grid is None:
-                plan = make_failed_plan("no_free_goal_nearby")
+                if required_goal_component is None:
+                    plan = make_failed_plan("no_free_goal_nearby")
+                else:
+                    plan = make_failed_plan("no_connected_goal_nearby")
             else:
                 effective_goal_grid = adjusted_goal_grid
                 goal_adjusted = True
-                goal_distances = compute_goal_adjustment_distances(
+                goal_distances = compute_adjustment_distances(
                     costmap=costmap,
-                    original_goal=goal_grid,
-                    adjusted_goal=adjusted_goal_grid,
+                    original_cell=goal_grid,
+                    adjusted_cell=adjusted_goal_grid,
                 )
                 goal_adjustment_distance_grid = goal_distances["grid"]
                 goal_adjustment_distance_world = goal_distances["world"]
-                plan = astar_plan(
-                    costmap=costmap,
-                    start=start_grid,
-                    goal=adjusted_goal_grid,
-                    allow_diagonal=bool(planner_config.get("allow_diagonal", True)),
-                )
-        else:
+                plan = None
+        elif goal_in_obstacle:
             plan = make_failed_plan("goal_in_obstacle")
-    else:
-        plan = astar_plan(
-            costmap=costmap,
-            start=start_grid,
-            goal=effective_goal_grid,
-            allow_diagonal=bool(planner_config.get("allow_diagonal", True)),
-        )
+
+    adjusted_start_component_id = components.component_id_at(effective_start_grid)
+    adjusted_goal_component_id = components.component_id_at(effective_goal_grid)
+    start_goal_same_component = bool(
+        adjusted_start_component_id is not None
+        and adjusted_goal_component_id is not None
+        and adjusted_start_component_id == adjusted_goal_component_id
+    )
+
+    if plan is None:
+        if not start_goal_same_component:
+            plan = make_failed_plan("start_goal_disconnected")
+        else:
+            plan = astar_plan(
+                costmap=costmap,
+                start=effective_start_grid,
+                goal=effective_goal_grid,
+                allow_diagonal=allow_diagonal,
+            )
     world_path = path_to_world_points(costmap, plan.path)
     write_path_csv(world_path, args.output_path)
     draw_planning_result(
         costmap=costmap,
         plan=plan,
-        start=start_grid,
+        start=effective_start_grid,
         goal=effective_goal_grid,
+        original_start=start_grid,
+        adjusted_start=adjusted_start_grid,
         original_goal=goal_grid,
         adjusted_goal=adjusted_goal_grid,
         output_path=args.output_figure,
         obstacle_threshold=obstacle_threshold,
+        planner_message=plan.message,
     )
 
     risk_level = load_risk_level(args.risk_json)
@@ -250,7 +353,7 @@ def main() -> None:
         plan_message=plan.message,
         path_found=metrics["path_found"],
         collision_flag=metrics["collision_flag"],
-        start_in_obstacle=start_in_obstacle,
+        start_in_obstacle=start_in_obstacle and not start_adjusted,
         goal_in_obstacle=goal_in_obstacle and not goal_adjusted,
     )
     metrics.update(
@@ -273,6 +376,22 @@ def main() -> None:
             "num_pedestrian_points": int(len(costmap.pedestrian_points)),
             "num_inflated_obstacle_cells": int(costmap.num_inflated_obstacle_cells),
             "num_predictions_out_of_bounds": int(costmap.num_predictions_out_of_bounds),
+            "adjusted_start_component_id": adjusted_start_component_id,
+            "adjusted_goal_component_id": adjusted_goal_component_id,
+            "start_goal_same_component": start_goal_same_component,
+            "num_free_components": int(components.num_components),
+            "largest_free_component_size": int(components.largest_component_size),
+            "free_cell_ratio": float(components.free_cell_ratio),
+            "obstacle_cell_ratio": float(components.obstacle_cell_ratio),
+            "auto_adjust_start": bool(args.auto_adjust_start),
+            "max_start_search_radius": int(args.max_start_search_radius),
+            "prefer_connected_goal": bool(args.prefer_connected_goal),
+            "prefer_largest_free_component": bool(args.prefer_largest_free_component),
+            "original_start_grid": grid_point_to_dict(start_grid),
+            "adjusted_start_grid": grid_point_to_dict(adjusted_start_grid),
+            "start_adjusted": bool(start_adjusted),
+            "start_adjustment_distance_grid": start_adjustment_distance_grid,
+            "start_adjustment_distance_world": start_adjustment_distance_world,
             "auto_adjust_goal": bool(args.auto_adjust_goal),
             "max_goal_search_radius": int(max_goal_search_radius),
             "original_goal_grid": grid_point_to_dict(goal_grid),
@@ -336,6 +455,67 @@ def make_failed_plan(message: str):
     return PlanResult(False, [], 0.0, 0, message)
 
 
+def plan_with_optional_goal_adjustment(
+    costmap,
+    start,
+    goal,
+    goal_in_obstacle: bool,
+    auto_adjust_goal: bool,
+    max_goal_search_radius: int,
+    allow_diagonal: bool,
+) -> dict[str, Any]:
+    """Run A*, optionally moving a blocked goal to the nearest free cell."""
+    from planning.astar import astar_plan, find_nearest_free_goal
+
+    adjusted_goal_grid = None
+    effective_goal_grid = goal
+    goal_adjusted = False
+    goal_adjustment_distance_grid = None
+    goal_adjustment_distance_world = None
+    if goal_in_obstacle:
+        if not auto_adjust_goal:
+            plan = make_failed_plan("goal_in_obstacle")
+        else:
+            adjusted_goal_grid = find_nearest_free_goal(
+                costmap=costmap,
+                original_goal=goal,
+                max_search_radius=max_goal_search_radius,
+            )
+            if adjusted_goal_grid is None:
+                plan = make_failed_plan("no_free_goal_nearby")
+            else:
+                effective_goal_grid = adjusted_goal_grid
+                goal_adjusted = True
+                goal_distances = compute_adjustment_distances(
+                    costmap=costmap,
+                    original_cell=goal,
+                    adjusted_cell=adjusted_goal_grid,
+                )
+                goal_adjustment_distance_grid = goal_distances["grid"]
+                goal_adjustment_distance_world = goal_distances["world"]
+                plan = astar_plan(
+                    costmap=costmap,
+                    start=start,
+                    goal=adjusted_goal_grid,
+                    allow_diagonal=allow_diagonal,
+                )
+    else:
+        plan = astar_plan(
+            costmap=costmap,
+            start=start,
+            goal=goal,
+            allow_diagonal=allow_diagonal,
+        )
+    return {
+        "plan": plan,
+        "adjusted_goal_grid": adjusted_goal_grid,
+        "effective_goal_grid": effective_goal_grid,
+        "goal_adjusted": goal_adjusted,
+        "goal_adjustment_distance_grid": goal_adjustment_distance_grid,
+        "goal_adjustment_distance_world": goal_adjustment_distance_world,
+    }
+
+
 def resolve_planner_message(
     plan_message: str,
     path_found: bool,
@@ -344,8 +524,14 @@ def resolve_planner_message(
     goal_in_obstacle: bool,
 ) -> str:
     """Return safety-aware planner message."""
+    if plan_message == "no_free_start_nearby":
+        return "no_free_start_nearby"
     if plan_message == "no_free_goal_nearby":
         return "no_free_goal_nearby"
+    if plan_message == "no_connected_goal_nearby":
+        return "no_connected_goal_nearby"
+    if plan_message == "start_goal_disconnected":
+        return "start_goal_disconnected"
     if start_in_obstacle:
         return "start_in_obstacle"
     if goal_in_obstacle:
@@ -365,9 +551,15 @@ def resolve_final_action(risk_level: str, safe_path_flag: bool, planner_message:
 
     if planner_message == "start_in_obstacle":
         return "stop_or_wait"
+    if planner_message == "no_free_start_nearby":
+        return "stop_or_wait"
     if planner_message == "goal_in_obstacle":
         return "choose_new_goal"
     if planner_message == "no_free_goal_nearby":
+        return "stop_or_wait"
+    if planner_message == "no_connected_goal_nearby":
+        return "stop_or_wait"
+    if planner_message == "start_goal_disconnected":
         return "stop_or_wait"
     if not safe_path_flag:
         return "stop_or_wait"
@@ -379,17 +571,26 @@ def point_distance(point_a, point_b) -> float:
     return math.hypot(point_a.x - point_b.x, point_a.y - point_b.y)
 
 
-def compute_goal_adjustment_distances(costmap, original_goal, adjusted_goal) -> dict[str, float]:
-    """Return goal adjustment distance in grid cells and world units."""
+def compute_adjustment_distances(costmap, original_cell, adjusted_cell) -> dict[str, float]:
+    """Return adjustment distance in grid cells and world units."""
     grid_distance = math.hypot(
-        adjusted_goal.row - original_goal.row,
-        adjusted_goal.col - original_goal.col,
+        adjusted_cell.row - original_cell.row,
+        adjusted_cell.col - original_cell.col,
     )
     world_distance = point_distance(
-        costmap.grid_to_world(original_goal),
-        costmap.grid_to_world(adjusted_goal),
+        costmap.grid_to_world(original_cell),
+        costmap.grid_to_world(adjusted_cell),
     )
     return {"grid": float(grid_distance), "world": float(world_distance)}
+
+
+def compute_goal_adjustment_distances(costmap, original_goal, adjusted_goal) -> dict[str, float]:
+    """Return goal adjustment distance in grid cells and world units."""
+    return compute_adjustment_distances(
+        costmap=costmap,
+        original_cell=original_goal,
+        adjusted_cell=adjusted_goal,
+    )
 
 
 def grid_point_to_dict(point) -> dict[str, int] | None:

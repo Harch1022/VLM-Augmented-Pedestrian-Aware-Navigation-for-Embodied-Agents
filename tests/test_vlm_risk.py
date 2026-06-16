@@ -6,7 +6,10 @@ import urllib.error
 from vlm.prompt_builder import (
     PedestrianTrajectory,
     Point2D,
+    PromptTooLongError,
     RiskReasoningInput,
+    build_compact_prompt_and_context,
+    build_compact_vlm_context,
     build_vlm_prompt,
 )
 from vlm.risk_parser import parse_risk_assessment
@@ -109,6 +112,151 @@ def test_prompt_requests_strict_json() -> None:
     assert "Return ONLY one valid JSON object" in prompt
     assert "risk_level" in prompt
     assert "suggested_action" in prompt
+
+
+def test_compact_context_handles_large_history_without_full_rows() -> None:
+    """Large history should be summarized rather than copied into the prompt."""
+    trajectory = PedestrianTrajectory(
+        track_id=1,
+        history=[Point2D(float(index), 1.0) for index in range(10_000)],
+        prediction=[Point2D(float(index), 0.5) for index in range(20)],
+    )
+    reasoning_input = RiskReasoningInput(
+        frame_path=None,
+        bev_image_path=None,
+        robot_position=Point2D(0.0, 0.0),
+        robot_goal=Point2D(0.0, 10.0),
+        pedestrian_trajectories=[trajectory],
+    )
+
+    prompt, context = build_compact_prompt_and_context(
+        reasoning_input=reasoning_input,
+        top_k_pedestrians=1,
+        max_points_per_track=6,
+        max_prompt_chars=20_000,
+        full_stats={"num_history_rows_loaded": 10_000, "num_prediction_rows_loaded": 20},
+    )
+
+    assert len(prompt) < 20_000
+    assert context["input_stats"]["num_history_rows_loaded"] == 10_000
+    summary = context["pedestrians"]["critical_summaries"][0]
+    assert summary["last_observed_position"] == {"x": 9999.0, "y": 1.0}
+    assert len(summary["sampled_predicted_points"]) == 6
+
+
+def test_compact_context_respects_top_k_and_max_points() -> None:
+    """Compact context should keep only top-k pedestrians and sampled prediction points."""
+    trajectories = [
+        PedestrianTrajectory(
+            track_id=track_id,
+            history=[Point2D(10.0 + track_id, 2.0)],
+            prediction=[Point2D(10.0 + track_id, float(step)) for step in range(12)],
+        )
+        for track_id in range(8)
+    ]
+    reasoning_input = RiskReasoningInput(
+        frame_path=None,
+        bev_image_path=None,
+        robot_position=Point2D(0.0, 0.0),
+        robot_goal=Point2D(0.0, 10.0),
+        pedestrian_trajectories=trajectories,
+    )
+
+    context = build_compact_vlm_context(
+        reasoning_input=reasoning_input,
+        top_k_pedestrians=3,
+        max_points_per_track=4,
+    )
+
+    summaries = context["pedestrians"]["critical_summaries"]
+    assert len(summaries) == 3
+    assert [summary["track_id"] for summary in summaries] == [0, 1, 2]
+    assert all(len(summary["sampled_predicted_points"]) == 4 for summary in summaries)
+
+
+def test_compact_context_includes_planner_metrics_fields() -> None:
+    """Planner fields from planning_metrics should appear in compact VLM context."""
+    reasoning_input = RiskReasoningInput(
+        frame_path=None,
+        bev_image_path=None,
+        robot_position=Point2D(0.0, 0.0),
+        robot_goal=Point2D(0.0, 10.0),
+        pedestrian_trajectories=[],
+        extra_context={
+            "planning_metrics": {
+                "goal_in_obstacle": True,
+                "min_distance_to_pedestrians": 0.81,
+                "final_action": "replan",
+                "original_goal_grid": {"row": 55, "col": 60},
+                "adjusted_goal_grid": {"row": 66, "col": 58},
+                "start_in_obstacle": True,
+                "original_start_grid": {"row": 5, "col": 4},
+                "adjusted_start_grid": {"row": 7, "col": 4},
+                "start_adjusted": True,
+                "goal_adjusted": True,
+                "adjusted_start_component_id": 1,
+                "adjusted_goal_component_id": 1,
+                "start_goal_same_component": True,
+                "num_free_components": 2,
+                "largest_free_component_size": 90,
+                "free_cell_ratio": 0.9,
+                "obstacle_cell_ratio": 0.1,
+                "num_inflated_obstacle_cells": 10,
+                "expanded_nodes": 42,
+            }
+        },
+    )
+
+    context = build_compact_vlm_context(reasoning_input=reasoning_input)
+
+    assert context["planner"]["goal_in_obstacle"] is True
+    assert context["planner"]["min_distance_to_pedestrians"] == 0.81
+    assert context["planner"]["final_action"] == "replan"
+    assert context["planner"]["original_goal_grid"] == {"row": 55, "col": 60}
+    assert context["planner"]["adjusted_goal_grid"] == {"row": 66, "col": 58}
+    assert context["planner"]["start_in_obstacle"] is True
+    assert context["planner"]["original_start_grid"] == {"row": 5, "col": 4}
+    assert context["planner"]["adjusted_start_grid"] == {"row": 7, "col": 4}
+    assert context["planner"]["start_adjusted"] is True
+    assert context["planner"]["goal_adjusted"] is True
+    assert context["planner"]["adjusted_start_component_id"] == 1
+    assert context["planner"]["adjusted_goal_component_id"] == 1
+    assert context["planner"]["start_goal_same_component"] is True
+    assert context["planner"]["num_free_components"] == 2
+    assert context["planner"]["largest_free_component_size"] == 90
+    assert context["planner"]["free_cell_ratio"] == 0.9
+    assert context["planner"]["obstacle_cell_ratio"] == 0.1
+    assert context["planner"]["num_inflated_obstacle_cells"] == 10
+    assert context["planner"]["expanded_nodes"] == 42
+
+
+def test_prompt_too_long_raises_clear_error() -> None:
+    """Prompt builder should fail clearly when the configured budget is too small."""
+    reasoning_input = RiskReasoningInput(
+        frame_path=None,
+        bev_image_path=None,
+        robot_position=Point2D(0.0, 0.0),
+        robot_goal=Point2D(0.0, 10.0),
+        pedestrian_trajectories=[
+            PedestrianTrajectory(
+                track_id=1,
+                history=[],
+                prediction=[Point2D(0.0, 1.0), Point2D(0.0, 2.0)],
+            )
+        ],
+    )
+
+    try:
+        build_compact_prompt_and_context(
+            reasoning_input=reasoning_input,
+            top_k_pedestrians=1,
+            max_points_per_track=1,
+            max_prompt_chars=10,
+        )
+    except PromptTooLongError as exc:
+        assert "max_prompt_chars" in str(exc)
+    else:
+        raise AssertionError("Expected PromptTooLongError for tiny prompt budget.")
 
 
 def test_api_client_requires_api_key(monkeypatch) -> None:

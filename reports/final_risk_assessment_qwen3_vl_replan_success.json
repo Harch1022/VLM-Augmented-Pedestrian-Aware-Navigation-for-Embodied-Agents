@@ -1,0 +1,16 @@
+{
+    "risk_level": "high",
+    "suggested_action": "stop",
+    "reason": "Critical pedestrian track_id 85 is predicted to intersect the robot's path with a minimum distance of 0.0003, well within the safety radius of 0.5; other critical pedestrians (28, 96, 23, 82) also have sub-0.01m min distances, indicating imminent collision risk.",
+    "critical_pedestrian_ids": [
+        85,
+        28,
+        96,
+        23,
+        82
+    ],
+    "confidence": 0.95,
+    "vlm_mode_used": "api",
+    "vlm_mode_requested": "api",
+    "vlm_fallback_reason": null
+}

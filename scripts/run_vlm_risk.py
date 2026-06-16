@@ -66,7 +66,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robot-y", type=float, default=0.0)
     parser.add_argument("--goal-x", type=float, default=0.0)
     parser.add_argument("--goal-y", type=float, default=10.0)
-    parser.add_argument("--top-k", type=int, default=8)
+    parser.add_argument("--top-k", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--top-k-pedestrians", type=int, default=5)
+    parser.add_argument("--max-points-per-track", type=int, default=6)
+    parser.add_argument("--max-prompt-chars", type=int, default=20_000)
     parser.add_argument("--dry-run", action="store_true", help="Print prompt and skip VLM call.")
     parser.add_argument(
         "--output-json",
@@ -86,7 +89,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--context-output",
         type=Path,
-        default=Path("reports/vlm_risk/vlm_context.json"),
+        default=Path("reports/vlm_risk/vlm_context_compact.json"),
+    )
+    parser.add_argument(
+        "--full-stats-output",
+        type=Path,
+        default=Path("reports/vlm_risk/vlm_context_full_stats.json"),
     )
     parser.add_argument(
         "--error-output",
@@ -111,7 +119,7 @@ def main() -> None:
     if str(src_path) not in sys.path:
         sys.path.insert(0, str(src_path))
 
-    from vlm.prompt_builder import build_vlm_context, build_vlm_prompt
+    from vlm.prompt_builder import build_compact_prompt_and_context
     from vlm.schema import Point2D, RiskReasoningInput
     from vlm.vlm_client import create_vlm_client
 
@@ -126,14 +134,17 @@ def main() -> None:
     risk_config = config.get("risk", {})
     context_payload = load_json(args.context_json) if args.context_json is not None else {}
     frame_image = args.frame_image or args.frame
-    trajectories = (
-        build_pedestrian_trajectories(
+    full_stats: dict[str, Any] = {
+        "num_history_rows_loaded": 0,
+        "num_prediction_rows_loaded": 0,
+    }
+    trajectories = []
+    if args.predictions is not None:
+        trajectories, full_stats = build_pedestrian_trajectories(
             predictions_csv=args.predictions,
             history_csv=args.history,
         )
-        if args.predictions is not None
-        else []
-    )
+    top_k_pedestrians = args.top_k_pedestrians if args.top_k is None else args.top_k
     planning_context = build_planning_context(
         context_payload=context_payload,
         fallback_start=Point2D(args.robot_x, args.robot_y),
@@ -148,10 +159,27 @@ def main() -> None:
         planning_context=planning_context,
         extra_context=context_payload,
     )
-    prompt = build_vlm_prompt(reasoning_input=reasoning_input, top_k=args.top_k)
-    context = build_vlm_context(reasoning_input=reasoning_input, top_k=args.top_k)
+    prompt, context = build_compact_prompt_and_context(
+        reasoning_input=reasoning_input,
+        top_k_pedestrians=top_k_pedestrians,
+        max_points_per_track=args.max_points_per_track,
+        max_prompt_chars=args.max_prompt_chars,
+        full_stats=full_stats,
+    )
+    full_stats.update(
+        {
+            "num_tracks_loaded": len(trajectories),
+            "num_pedestrians_in_context": context["pedestrians"]["num_in_context"],
+            "top_k_pedestrians": top_k_pedestrians,
+            "max_points_per_track": args.max_points_per_track,
+            "prompt_chars": len(prompt),
+            "context_json_chars": len(json.dumps(context)),
+            "max_prompt_chars": args.max_prompt_chars,
+        }
+    )
     write_text(prompt, args.prompt_output)
     write_json(context, args.context_output)
+    write_json(full_stats, args.full_stats_output)
     provider = args.vlm_mode or args.mode or str(vlm_config.get("provider", "mock"))
     model = args.vlm_model or os.environ.get("VLM_MODEL") or str(
         vlm_config.get("model", "qwen3-vl-flash")
@@ -166,6 +194,11 @@ def main() -> None:
                 reasoning_input=reasoning_input,
                 prompt=prompt,
                 temperature=float(vlm_config.get("temperature", 0.0)),
+            )
+            enrich_request_debug_payload(
+                debug_payload=debug_payload,
+                context=context,
+                full_stats=full_stats,
             )
             write_json(debug_payload, args.save_request_payload_debug)
         print(prompt)
@@ -195,6 +228,13 @@ def main() -> None:
                 prompt=prompt,
                 output_path=args.save_request_payload_debug,
             )
+            debug_payload = load_json(args.save_request_payload_debug)
+            enrich_request_debug_payload(
+                debug_payload=debug_payload,
+                context=context,
+                full_stats=full_stats,
+            )
+            write_json(debug_payload, args.save_request_payload_debug)
         else:
             write_json(
                 {
@@ -275,6 +315,21 @@ def optional_bool(value: Any) -> bool | None:
     return bool(value)
 
 
+def enrich_request_debug_payload(
+    debug_payload: dict[str, Any],
+    context: dict[str, Any],
+    full_stats: dict[str, Any],
+) -> None:
+    """Add compact-context stats to a redacted request debug payload."""
+    debug_payload["prompt_chars"] = debug_payload.get("prompt_length", 0)
+    debug_payload["context_json_chars"] = len(json.dumps(context))
+    debug_payload["num_history_rows_loaded"] = full_stats.get("num_history_rows_loaded", 0)
+    debug_payload["num_prediction_rows_loaded"] = full_stats.get("num_prediction_rows_loaded", 0)
+    debug_payload["num_pedestrians_in_context"] = full_stats.get("num_pedestrians_in_context", 0)
+    debug_payload["max_points_per_track"] = full_stats.get("max_points_per_track", 0)
+    debug_payload["top_k_pedestrians"] = full_stats.get("top_k_pedestrians", 0)
+
+
 def load_yaml(config_path: Path) -> dict[str, Any]:
     """Load YAML config if it exists."""
     config_path = config_path.expanduser()
@@ -293,12 +348,19 @@ def load_json(json_path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def build_pedestrian_trajectories(predictions_csv: Path, history_csv: Path | None):
+def build_pedestrian_trajectories(
+    predictions_csv: Path,
+    history_csv: Path | None,
+) -> tuple[list, dict[str, int]]:
     """Build pedestrian trajectory objects from prediction and optional history CSVs."""
     from vlm.schema import PedestrianTrajectory
 
-    prediction_by_track = load_prediction_points(predictions_csv)
-    history_by_track = load_history_points(history_csv) if history_csv is not None else {}
+    prediction_by_track, num_prediction_rows = load_prediction_points(predictions_csv)
+    if history_csv is not None:
+        history_by_track, num_history_rows = load_history_points(history_csv)
+    else:
+        history_by_track = {}
+        num_history_rows = 0
     trajectories = []
     for track_id in sorted(prediction_by_track):
         trajectories.append(
@@ -308,10 +370,13 @@ def build_pedestrian_trajectories(predictions_csv: Path, history_csv: Path | Non
                 prediction=prediction_by_track[track_id],
             )
         )
-    return trajectories
+    return trajectories, {
+        "num_prediction_rows_loaded": num_prediction_rows,
+        "num_history_rows_loaded": num_history_rows,
+    }
 
 
-def load_prediction_points(predictions_csv: Path) -> dict[int, list]:
+def load_prediction_points(predictions_csv: Path) -> tuple[dict[int, list], int]:
     """Load predicted future points grouped by track ID."""
     from vlm.schema import Point2D
 
@@ -332,10 +397,10 @@ def load_prediction_points(predictions_csv: Path) -> dict[int, list]:
             grouped[int(row["track_id"])].append(
                 Point2D(float(row["pred_x"]), float(row["pred_y"]))
             )
-    return dict(grouped)
+    return dict(grouped), len(rows)
 
 
-def load_history_points(history_csv: Path) -> dict[int, list]:
+def load_history_points(history_csv: Path) -> tuple[dict[int, list], int]:
     """Load BEV history points grouped by track ID."""
     from vlm.schema import Point2D
 
@@ -351,11 +416,13 @@ def load_history_points(history_csv: Path) -> dict[int, list]:
         if missing_columns:
             raise ValueError(f"History CSV is missing columns: {sorted(missing_columns)}")
 
+        row_count = 0
         for row in reader:
+            row_count += 1
             grouped[int(row["track_id"])].append(
                 Point2D(float(row["world_x"]), float(row["world_y"]))
             )
-    return {track_id: points[-8:] for track_id, points in grouped.items()}
+    return {track_id: points[-8:] for track_id, points in grouped.items()}, row_count
 
 
 def write_json(payload: dict, output_path: Path) -> None:

@@ -23,8 +23,11 @@ def draw_planning_result(
     goal: GridPoint | None,
     output_path: Path,
     obstacle_threshold: float | None = None,
+    original_start: GridPoint | None = None,
+    adjusted_start: GridPoint | None = None,
     original_goal: GridPoint | None = None,
     adjusted_goal: GridPoint | None = None,
+    planner_message: str | None = None,
 ) -> None:
     """Draw costmap, pedestrian risk cells, and planned path."""
     output_path = output_path.expanduser()
@@ -47,14 +50,27 @@ def draw_planning_result(
         ys = [point.row for point in plan.path]
         axis.plot(xs, ys, color="#00e5ff", linewidth=3.5, label="planned path", zorder=5)
 
+    if original_start is not None and adjusted_start is not None:
+        axis.scatter(
+            [original_start.col],
+            [original_start.row],
+            facecolors="none",
+            edgecolors="#32d74b",
+            linewidths=2.2,
+            s=190,
+            marker="s",
+            label="original start",
+            zorder=6,
+        )
     if start is not None:
+        start_label = "adjusted start" if adjusted_start is not None else "start"
         axis.scatter(
             [start.col],
             [start.row],
             color="lime",
             edgecolor="black",
             s=130,
-            label="start",
+            label=start_label,
             zorder=6,
         )
     if original_goal is not None and adjusted_goal is not None:
@@ -82,7 +98,9 @@ def draw_planning_result(
             zorder=6,
         )
     title = "Dynamic Costmap and A* Path"
-    if plan.path and any(costmap.is_obstacle(point, threshold) for point in plan.path):
+    if planner_message in {"start_goal_disconnected", "no_connected_goal_nearby"}:
+        title = f"Planning failed: {planner_message}"
+    elif plan.path and any(costmap.is_obstacle(point, threshold) for point in plan.path):
         title = "Unsafe path: collision on planned route"
     elif not plan.success:
         title = f"Planning failed: {plan.message}"

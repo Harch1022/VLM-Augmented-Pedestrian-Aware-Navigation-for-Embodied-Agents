@@ -54,6 +54,21 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="VLM model name. Priority: CLI > VLM_MODEL env > configs/vlm.yaml.",
     )
+    parser.add_argument("--top-k-pedestrians", type=int, default=5)
+    parser.add_argument("--max-points-per-track", type=int, default=6)
+    parser.add_argument("--max-prompt-chars", type=int, default=20_000)
+    parser.add_argument(
+        "--save-request-payload-debug",
+        type=Path,
+        default=None,
+        help="Optional redacted VLM request debug JSON path.",
+    )
+    parser.add_argument(
+        "--error-output",
+        type=Path,
+        default=None,
+        help="Optional VLM API error response output path.",
+    )
     parser.add_argument("--skip-vlm", action="store_true", help="Skip VLM and use low-risk JSON.")
     parser.add_argument(
         "--device",
@@ -92,8 +107,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Treat pedestrian risk cells as hard obstacles in planning.",
     )
+    parser.add_argument("--auto-adjust-start", action="store_true")
+    parser.add_argument("--max-start-search-radius", type=int, default=20)
     parser.add_argument("--auto-adjust-goal", action="store_true")
     parser.add_argument("--max-goal-search-radius", type=int, default=None)
+    parser.add_argument(
+        "--prefer-connected-goal",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--prefer-largest-free-component", action="store_true")
     parser.add_argument("--start-x", type=float, default=None)
     parser.add_argument("--start-y", type=float, default=None)
     parser.add_argument("--goal-x", type=float, default=None)
@@ -145,6 +168,8 @@ def main() -> None:
     args.output_dir = output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = build_artifact_paths(output_dir)
+    vlm_request_debug_path = args.save_request_payload_debug or artifacts["vlm_request_debug_json"]
+    vlm_error_output_path = args.error_output or artifacts["vlm_error_response"]
     stage_results: list[dict[str, Any]] = []
 
     try:
@@ -306,6 +331,24 @@ def main() -> None:
             )
             write_text("VLM skipped by --skip-vlm.", artifacts["vlm_raw_response"])
             write_json({"skip_vlm": True}, artifacts["vlm_context_json"])
+            write_json(
+                build_vlm_stats_payload(
+                    args=args,
+                    prompt_chars=0,
+                    context_json_chars=0,
+                    num_pedestrians_in_context=0,
+                ),
+                artifacts["vlm_context_full_stats_json"],
+            )
+            write_json(
+                {
+                    "mode": "skipped",
+                    "top_k_pedestrians": args.top_k_pedestrians,
+                    "max_points_per_track": args.max_points_per_track,
+                    "max_prompt_chars": args.max_prompt_chars,
+                },
+                vlm_request_debug_path,
+            )
             write_json(read_json(artifacts["risk_json"]), artifacts["risk_decisions_json"])
             stage_results.append({"name": "vlm_risk", "status": "skipped", "seconds": 0.0})
         else:
@@ -338,8 +381,18 @@ def main() -> None:
                 str(artifacts["vlm_raw_response"]),
                 "--context-output",
                 str(artifacts["vlm_context_json"]),
+                "--full-stats-output",
+                str(artifacts["vlm_context_full_stats_json"]),
                 "--error-output",
-                str(artifacts["vlm_error_response"]),
+                str(vlm_error_output_path),
+                "--top-k-pedestrians",
+                str(args.top_k_pedestrians),
+                "--max-points-per-track",
+                str(args.max_points_per_track),
+                "--max-prompt-chars",
+                str(args.max_prompt_chars),
+                "--save-request-payload-debug",
+                str(vlm_request_debug_path),
             ]
             add_vlm_robot_args(vlm_command, args)
             try:
@@ -351,6 +404,8 @@ def main() -> None:
                         artifacts["risk_prompt"],
                         artifacts["vlm_raw_response"],
                         artifacts["vlm_context_json"],
+                        artifacts["vlm_context_full_stats_json"],
+                        vlm_request_debug_path,
                     ],
                     stage_results=stage_results,
                 )
@@ -372,6 +427,8 @@ def main() -> None:
                         artifacts["risk_prompt"],
                         artifacts["vlm_raw_response"],
                         artifacts["vlm_context_json"],
+                        artifacts["vlm_context_full_stats_json"],
+                        vlm_request_debug_path,
                     ],
                     stage_results=stage_results,
                 )
@@ -403,10 +460,20 @@ def main() -> None:
             planning_command.extend(["--safety-radius", str(args.safety_radius)])
         if args.hard_obstacle:
             planning_command.append("--hard-obstacle")
+        if args.auto_adjust_start:
+            planning_command.append("--auto-adjust-start")
+        if args.max_start_search_radius is not None:
+            planning_command.extend(
+                ["--max-start-search-radius", str(args.max_start_search_radius)]
+            )
         if args.auto_adjust_goal:
             planning_command.append("--auto-adjust-goal")
         if args.max_goal_search_radius is not None:
             planning_command.extend(["--max-goal-search-radius", str(args.max_goal_search_radius)])
+        if not args.prefer_connected_goal:
+            planning_command.append("--no-prefer-connected-goal")
+        if args.prefer_largest_free_component:
+            planning_command.append("--prefer-largest-free-component")
         run_stage(
             name="planning",
             command=planning_command,
@@ -417,6 +484,66 @@ def main() -> None:
             ],
             stage_results=stage_results,
         )
+
+        if not args.skip_vlm:
+            post_planning_context = build_post_planning_context_payload(
+                pipeline_config=pipeline_config,
+                planning_metrics=read_json(artifacts["planning_metrics_json"]),
+            )
+            write_json(post_planning_context, artifacts["vlm_pipeline_context_json"])
+            post_planning_vlm_command = replace_command_arg(
+                command=vlm_command,
+                flag="--context-json",
+                value=artifacts["vlm_pipeline_context_json"],
+            )
+            vlm_mode_used = args.vlm_mode
+            vlm_fallback_reason = None
+            try:
+                run_stage(
+                    name="vlm_risk_post_planning",
+                    command=post_planning_vlm_command,
+                    expected_outputs=[
+                        artifacts["risk_json"],
+                        artifacts["risk_prompt"],
+                        artifacts["vlm_raw_response"],
+                        artifacts["vlm_context_json"],
+                        artifacts["vlm_context_full_stats_json"],
+                        vlm_request_debug_path,
+                    ],
+                    stage_results=stage_results,
+                )
+            except PipelineError as exc:
+                if args.vlm_mode != "api":
+                    raise
+                vlm_mode_used = "mock"
+                vlm_fallback_reason = str(exc)
+                logger.warning(
+                    "Post-planning API VLM failed; falling back to mock. Reason: %s",
+                    exc,
+                )
+                fallback_command = [
+                    item if item != "api" else "mock"
+                    for item in post_planning_vlm_command
+                ]
+                run_stage(
+                    name="vlm_risk_post_planning_mock_fallback",
+                    command=fallback_command,
+                    expected_outputs=[
+                        artifacts["risk_json"],
+                        artifacts["risk_prompt"],
+                        artifacts["vlm_raw_response"],
+                        artifacts["vlm_context_json"],
+                        artifacts["vlm_context_full_stats_json"],
+                        vlm_request_debug_path,
+                    ],
+                    stage_results=stage_results,
+                )
+            risk_payload = read_json(artifacts["risk_json"])
+            risk_payload["vlm_mode_requested"] = args.vlm_mode
+            risk_payload["vlm_mode_used"] = vlm_mode_used
+            risk_payload["vlm_fallback_reason"] = vlm_fallback_reason
+            write_json(risk_payload, artifacts["risk_json"])
+            write_json(read_json(artifacts["risk_json"]), artifacts["risk_decisions_json"])
 
         demo_output = (
             artifacts["summary_demo_video"]
@@ -483,6 +610,8 @@ def main() -> None:
             video_audit=video_audit,
             demo_output=demo_output,
             pipeline_config=pipeline_config,
+            vlm_request_debug_path=vlm_request_debug_path,
+            vlm_error_output_path=vlm_error_output_path,
         )
         write_json(metrics, artifacts["pipeline_metrics_json"])
         logger.info("Pipeline complete. Demo video: %s", demo_output)
@@ -551,10 +680,17 @@ def build_pipeline_config(
         "vlm_mode": args.vlm_mode,
         "vlm_model": vlm_model,
         "skip_vlm": bool(args.skip_vlm),
+        "top_k_pedestrians": args.top_k_pedestrians,
+        "max_points_per_track": args.max_points_per_track,
+        "max_prompt_chars": args.max_prompt_chars,
         "safety_radius": safety_radius,
         "hard_obstacle": hard_obstacle,
+        "auto_adjust_start": bool(args.auto_adjust_start),
+        "max_start_search_radius": args.max_start_search_radius,
         "auto_adjust_goal": bool(args.auto_adjust_goal),
         "max_goal_search_radius": args.max_goal_search_radius,
+        "prefer_connected_goal": bool(args.prefer_connected_goal),
+        "prefer_largest_free_component": bool(args.prefer_largest_free_component),
         "drop_out_of_bounds": bool(args.drop_out_of_bounds),
         "bounds": {
             "x_min": args.x_min,
@@ -612,7 +748,10 @@ def build_artifact_paths(output_dir: Path) -> dict[str, Path]:
         "risk_decisions_json": output_dir / "risk_decisions.json",
         "risk_prompt": output_dir / "vlm_prompt.txt",
         "vlm_raw_response": output_dir / "vlm_raw_response.txt",
-        "vlm_context_json": output_dir / "vlm_context.json",
+        "vlm_context_json": output_dir / "vlm_context_compact.json",
+        "vlm_context_full_stats_json": output_dir / "vlm_context_full_stats.json",
+        "vlm_pipeline_context_json": output_dir / "vlm_pipeline_context.json",
+        "vlm_request_debug_json": output_dir / "vlm_request_debug.json",
         "vlm_error_response": output_dir / "vlm_error_response.txt",
         "planning_image": output_dir / "planning_result.png",
         "planned_path_csv": output_dir / "planned_path.csv",
@@ -709,6 +848,50 @@ def add_vlm_robot_args(command: list[str], args: argparse.Namespace) -> None:
             command.extend([flag, str(value)])
 
 
+def build_post_planning_context_payload(
+    pipeline_config: dict[str, Any],
+    planning_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge planning metrics into the context JSON consumed by VLM risk reasoning."""
+    payload = dict(pipeline_config)
+    payload["planning_metrics"] = planning_metrics
+    return payload
+
+
+def replace_command_arg(command: list[str], flag: str, value: Path | str) -> list[str]:
+    """Return a command copy with one flag value replaced."""
+    updated = list(command)
+    try:
+        flag_index = updated.index(flag)
+    except ValueError as exc:
+        raise PipelineError(f"Command is missing required flag: {flag}") from exc
+    value_index = flag_index + 1
+    if value_index >= len(updated):
+        raise PipelineError(f"Command flag has no value to replace: {flag}")
+    updated[value_index] = str(value)
+    return updated
+
+
+def build_vlm_stats_payload(
+    args: argparse.Namespace,
+    prompt_chars: int,
+    context_json_chars: int,
+    num_pedestrians_in_context: int,
+) -> dict[str, int]:
+    """Build VLM context stats for skipped or synthetic pipeline cases."""
+    return {
+        "num_prediction_rows_loaded": 0,
+        "num_history_rows_loaded": 0,
+        "num_tracks_loaded": 0,
+        "num_pedestrians_in_context": num_pedestrians_in_context,
+        "top_k_pedestrians": args.top_k_pedestrians,
+        "max_points_per_track": args.max_points_per_track,
+        "prompt_chars": prompt_chars,
+        "context_json_chars": context_json_chars,
+        "max_prompt_chars": args.max_prompt_chars,
+    }
+
+
 def build_pipeline_metrics(
     args: argparse.Namespace,
     artifacts: dict[str, Path],
@@ -718,12 +901,17 @@ def build_pipeline_metrics(
     video_audit: dict[str, Any],
     demo_output: Path,
     pipeline_config: dict[str, Any],
+    vlm_request_debug_path: Path,
+    vlm_error_output_path: Path,
 ) -> dict[str, Any]:
     """Aggregate measured metrics and artifact paths into one JSON payload."""
     planning_metrics = read_json(artifacts["planning_metrics_json"])
     predictor_metrics = read_json(artifacts["predictor_metrics_json"])
     risk_decision = read_json(artifacts["risk_json"])
     bev_audit = read_json(artifacts["bev_audit_json"])
+    vlm_stats = read_json_if_exists(artifacts["vlm_context_full_stats_json"])
+    vlm_context = read_json_if_exists(artifacts["vlm_context_json"])
+    vlm_planner_context = vlm_context.get("planner", {}) if isinstance(vlm_context, dict) else {}
     return {
         "pipeline": {
             "video": str(args.video),
@@ -731,6 +919,9 @@ def build_pipeline_metrics(
             "predictor": args.predictor,
             "vlm_mode": args.vlm_mode,
             "skip_vlm": bool(args.skip_vlm),
+            "top_k_pedestrians": args.top_k_pedestrians,
+            "max_points_per_track": args.max_points_per_track,
+            "max_prompt_chars": args.max_prompt_chars,
             "device": args.device,
             "demo_mode": args.demo_mode,
             "demo_fps": args.demo_fps,
@@ -750,10 +941,54 @@ def build_pipeline_metrics(
             "planned_path_points": count_csv_rows(artifacts["planned_path_csv"]),
         },
         "risk_decision": risk_decision,
+        "planning_safety": {
+            "start_in_obstacle": planning_metrics.get("start_in_obstacle"),
+            "goal_in_obstacle": planning_metrics.get("goal_in_obstacle"),
+            "start_adjusted": planning_metrics.get("start_adjusted"),
+            "goal_adjusted": planning_metrics.get("goal_adjusted"),
+            "path_found": planning_metrics.get("path_found"),
+            "safe_path_flag": planning_metrics.get("safe_path_flag"),
+            "success_flag": planning_metrics.get("success_flag"),
+            "planner_message": planning_metrics.get("planner_message"),
+            "original_start_grid": planning_metrics.get("original_start_grid"),
+            "adjusted_start_grid": planning_metrics.get("adjusted_start_grid"),
+            "original_goal_grid": planning_metrics.get("original_goal_grid"),
+            "adjusted_goal_grid": planning_metrics.get("adjusted_goal_grid"),
+            "adjusted_start_component_id": planning_metrics.get(
+                "adjusted_start_component_id"
+            ),
+            "adjusted_goal_component_id": planning_metrics.get("adjusted_goal_component_id"),
+            "start_goal_same_component": planning_metrics.get("start_goal_same_component"),
+            "num_free_components": planning_metrics.get("num_free_components"),
+            "largest_free_component_size": planning_metrics.get(
+                "largest_free_component_size"
+            ),
+            "free_cell_ratio": planning_metrics.get("free_cell_ratio"),
+            "obstacle_cell_ratio": planning_metrics.get("obstacle_cell_ratio"),
+            "num_inflated_obstacle_cells": planning_metrics.get(
+                "num_inflated_obstacle_cells"
+            ),
+            "expanded_nodes": planning_metrics.get("expanded_nodes"),
+        },
         "vlm": {
             "vlm_mode_requested": risk_decision.get("vlm_mode_requested", args.vlm_mode),
             "vlm_mode_used": risk_decision.get("vlm_mode_used", args.vlm_mode),
             "vlm_fallback_reason": risk_decision.get("vlm_fallback_reason"),
+            "top_k_pedestrians": args.top_k_pedestrians,
+            "max_points_per_track": args.max_points_per_track,
+            "max_prompt_chars": args.max_prompt_chars,
+            "vlm_prompt_chars": vlm_stats.get(
+                "prompt_chars",
+                file_char_count(artifacts["risk_prompt"]),
+            ),
+            "vlm_context_json_chars": vlm_stats.get(
+                "context_json_chars",
+                file_char_count(artifacts["vlm_context_json"]),
+            ),
+            "num_pedestrians_in_context": vlm_stats.get("num_pedestrians_in_context", 0),
+            "planner": vlm_planner_context,
+            "request_debug_json": str(vlm_request_debug_path),
+            "error_output": str(vlm_error_output_path),
         },
         "predictor_metrics": predictor_metrics,
         "planning_metrics": planning_metrics,
@@ -786,6 +1021,22 @@ def read_json(json_path: Path) -> dict[str, Any]:
     """Read JSON from disk."""
     require_file(json_path, "JSON file")
     return json.loads(json_path.expanduser().read_text(encoding="utf-8"))
+
+
+def read_json_if_exists(json_path: Path) -> dict[str, Any]:
+    """Read JSON when available, otherwise return an empty dict."""
+    json_path = json_path.expanduser()
+    if not json_path.is_file():
+        return {}
+    return json.loads(json_path.read_text(encoding="utf-8"))
+
+
+def file_char_count(path: Path) -> int:
+    """Return UTF-8 character count for a file, or zero when absent."""
+    path = path.expanduser()
+    if not path.is_file():
+        return 0
+    return len(path.read_text(encoding="utf-8"))
 
 
 def load_yaml(config_path: Path) -> dict[str, Any]:

@@ -197,7 +197,8 @@ python scripts/run_vlm_risk.py \
 - `reports/vlm_risk/risk_assessment.json`
 - `reports/vlm_risk/vlm_prompt.txt`
 - `reports/vlm_risk/vlm_raw_response.txt`
-- `reports/vlm_risk/vlm_context.json`
+- `reports/vlm_risk/vlm_context_compact.json`
+- `reports/vlm_risk/vlm_context_full_stats.json`
 
 dry-run 只生成并打印 prompt，不调用 API：
 
@@ -234,7 +235,34 @@ python scripts/run_vlm_risk.py \
   --vlm-model qwen3-vl-flash \
   --dry-run \
   --prompt-output reports/vlm_risk/vlm_prompt.txt \
-  --context-output reports/vlm_risk/vlm_context.json
+  --context-output reports/vlm_risk/vlm_context_compact.json \
+  --full-stats-output reports/vlm_risk/vlm_context_full_stats.json
+```
+
+VLM 输入会自动压缩为 embodied navigation risk summary，不会把完整 CSV 或上万行轨迹直接塞进 prompt。默认只保留最接近机器人路径的 5 个行人，每个行人最多采样 6 个预测点，并限制 prompt 长度：
+
+```bash
+python scripts/run_vlm_risk.py \
+  --predictions outputs/predictions/cv_predictions.csv \
+  --history outputs/predictions/trajectories_bev_filtered.csv \
+  --frame-image outputs/runs/demo_mock_cv/current_frame.jpg \
+  --bev-image outputs/runs/demo_mock_cv/bev_result.png \
+  --vlm-mode api \
+  --vlm-model qwen3-vl-flash \
+  --top-k-pedestrians 5 \
+  --max-points-per-track 6 \
+  --max-prompt-chars 20000 \
+  --dry-run \
+  --prompt-output reports/vlm_risk/vlm_prompt.txt \
+  --context-output reports/vlm_risk/vlm_context_compact.json \
+  --full-stats-output reports/vlm_risk/vlm_context_full_stats.json
+```
+
+检查压缩前后统计与实际发送给 VLM 的 compact context：
+
+```bash
+python -m json.tool reports/vlm_risk/vlm_context_full_stats.json
+python -m json.tool reports/vlm_risk/vlm_context_compact.json
 ```
 
 真实 API 调用示例：
@@ -246,7 +274,10 @@ python scripts/run_vlm_risk.py \
   --frame-image outputs/runs/demo_mock_cv/current_frame.jpg \
   --bev-image outputs/runs/demo_mock_cv/bev_result.png \
   --vlm-mode api \
-  --vlm-model qwen3-vl-flash
+  --vlm-model qwen3-vl-flash \
+  --top-k-pedestrians 5 \
+  --max-points-per-track 6 \
+  --max-prompt-chars 20000
 ```
 
 如果需要排查 400 Bad Request，先运行最小请求脚本：
@@ -272,6 +303,8 @@ python scripts/run_vlm_risk.py \
   --bev-image outputs/runs/demo_mock_cv/bev_result.png \
   --vlm-mode api \
   --vlm-model qwen3-vl-flash \
+  --top-k-pedestrians 5 \
+  --max-points-per-track 6 \
   --save-request-payload-debug reports/vlm_risk/vlm_request_debug.json
 ```
 
@@ -387,9 +420,15 @@ python scripts/run_pipeline.py \
   --predictor constant_velocity \
   --vlm-mode api \
   --vlm-model qwen3-vl-flash \
+  --top-k-pedestrians 5 \
+  --max-points-per-track 6 \
+  --max-prompt-chars 20000 \
   --hard-obstacle \
   --safety-radius 0.8 \
+  --auto-adjust-start \
+  --max-start-search-radius 20 \
   --auto-adjust-goal \
+  --max-goal-search-radius 40 \
   --run-name demo_qwen3_vl_flash
 ```
 
@@ -415,12 +454,33 @@ python scripts/run_pipeline.py \
 - `final_demo.mp4`
 - `metrics.json`
 - `risk_assessment.json`
+- `vlm_prompt.txt`
+- `vlm_context_compact.json`
+- `vlm_context_full_stats.json`
+- `vlm_pipeline_context.json`
+- `vlm_request_debug.json`
+- `vlm_error_response.txt`，仅 API 失败或调试时有实际错误内容
 - `planning_result.png`
 - `planned_path.csv`
 - `pipeline_config.json`
 - `video_audit.json`
 
-`pipeline_config.json` 会记录输入视频、predictor、VLM 模式、`safety_radius`、hard obstacle 配置、auto-adjust-goal、运行时间戳和当前 git commit hash。`video_audit.json` 会记录输入视频、中间视频和最终 demo 的 FPS、帧数、时长、分辨率与可读性。
+`pipeline_config.json` 会记录输入视频、predictor、VLM 模式、`safety_radius`、hard obstacle 配置、auto-adjust-start/goal、运行时间戳和当前 git commit hash。`video_audit.json` 会记录输入视频、中间视频和最终 demo 的 FPS、帧数、时长、分辨率与可读性。
+
+当 hard obstacle 模式下 start 或 goal 落入行人膨胀障碍，可以显式启用：
+
+```bash
+--auto-adjust-start --max-start-search-radius 20
+--auto-adjust-goal --max-goal-search-radius 20
+```
+
+默认启用 `--prefer-connected-goal`，goal adjustment 会优先选择与 adjusted start 在同一 free-space connected component 中的 free cell。可选启用 `--prefer-largest-free-component`，在没有已知连通目标时优先选择最大 free component。
+
+`metrics.json` 的 `planning_safety` 和 `planning_metrics` 会记录 `start_in_obstacle`、`goal_in_obstacle`、`start_adjusted`、`goal_adjusted`、`path_found`、`safe_path_flag`、`success_flag`、`adjusted_start_component_id`、`adjusted_goal_component_id`、`start_goal_same_component`、`num_free_components`、`largest_free_component_size`、`free_cell_ratio`、`obstacle_cell_ratio`、`num_inflated_obstacle_cells` 和 `expanded_nodes`。
+
+如果 `planner_message=start_goal_disconnected`，说明 start 与 goal 不在同一 free-space component。此时可以尝试增大 `--max-goal-search-radius`，启用 `--prefer-largest-free-component`，或降低 `--safety-radius`。如果 `free_cell_ratio` 低于 5%，系统会 warning：costmap 几乎被阻塞，建议降低 `safety_radius` 或使用时间维度规划。
+
+Full pipeline 中 VLM 会先生成风险判断供 planner 使用；planning 完成后，pipeline 会把 `planning_metrics.json` 合并进 `vlm_pipeline_context.json`，再刷新最终的 `vlm_context_compact.json`、`vlm_prompt.txt` 和 `risk_assessment.json`。因此最终 compact context 的 `planner` 字段应包含 `safety_radius`、`path_found`、`collision_flag`、`safe_path_flag`、`success_flag`、`goal_in_obstacle`、`min_distance_to_pedestrians`、`final_action`、`original_goal_grid` 和 `adjusted_goal_grid`。
 
 final demo 时长规则：
 
