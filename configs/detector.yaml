@@ -1,0 +1,28 @@
+# Stage 2 configuration for YOLO pedestrian detection.
+model:
+  name: yolo_pedestrian_detector
+  weights: yolov8n.pt
+  task: detect
+
+runtime:
+  device_policy: mps_if_available_else_cpu
+  image_size: 640
+  confidence_threshold: 0.25
+  iou_threshold: 0.45
+
+classes:
+  pedestrian_class_id: 0
+  pedestrian_class_name: person
+
+outputs:
+  output_video: outputs/videos/detection_result.mp4
+  output_csv: outputs/predictions/detections.csv
+
+cli:
+  command: >-
+    python scripts/run_detection.py
+    --video data/samples/example.mp4
+    --output-video outputs/videos/detection_result.mp4
+    --output-csv outputs/predictions/detections.csv
+    --model yolov8n.pt
+    --device auto

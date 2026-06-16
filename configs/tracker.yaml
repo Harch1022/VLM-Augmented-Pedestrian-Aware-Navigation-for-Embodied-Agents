@@ -1,0 +1,22 @@
+# Stage 3 configuration for multi-object tracking.
+tracker:
+  name: simple_iou_tracker
+  max_missing: 30
+  iou_threshold: 0.3
+  fallback: true
+
+inputs:
+  detections_csv: outputs/predictions/detections.csv
+  video: data/samples/test.mp4
+
+outputs:
+  output_video: outputs/videos/tracking_result.mp4
+  trajectories_csv: outputs/predictions/trajectories.csv
+  trajectories_json: outputs/predictions/trajectories.json
+  trail_length: 30
+
+cli:
+  command: >-
+    python scripts/run_tracking.py
+    --detections outputs/predictions/detections.csv
+    --video data/samples/test.mp4

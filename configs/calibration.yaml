@@ -1,0 +1,41 @@
+# Stage 4 toy calibration for homography and BEV mapping.
+#
+# Replace these points with real scene calibration before using results for
+# physical navigation. The toy points only keep the pipeline runnable.
+calibration:
+  mode: toy
+  image_points:
+    - [100.0, 700.0]
+    - [1180.0, 700.0]
+    - [900.0, 360.0]
+    - [380.0, 360.0]
+  world_points:
+    - [-3.0, 0.0]
+    - [3.0, 0.0]
+    - [3.0, 8.0]
+    - [-3.0, 8.0]
+
+inputs:
+  trajectories_csv: outputs/predictions/trajectories.csv
+
+outputs:
+  trajectories_bev_csv: outputs/predictions/trajectories_bev.csv
+  bev_image: outputs/figures/bev_trajectories.png
+  bev_video: outputs/videos/bev_trajectories.mp4
+
+visualization:
+  width_pixels: 800
+  height_pixels: 800
+  fps: 15.0
+  trail_length: 60
+  bounds:
+    x_min: -12.0
+    x_max: 12.0
+    y_min: -1.0
+    y_max: 55.0
+
+cli:
+  command: >-
+    python scripts/run_bev_mapping.py
+    --trajectories outputs/predictions/trajectories.csv
+    --config configs/calibration.yaml

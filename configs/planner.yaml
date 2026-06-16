@@ -1,0 +1,39 @@
+# Stage 8 configuration for dynamic costmap and A* planning.
+costmap:
+  width_cells: 120
+  height_cells: 280
+  resolution_meters: 0.2
+  origin_x: -12.0
+  origin_y: -1.0
+  obstacle_cost: 255
+  pedestrian_risk_cost: 180
+  hard_obstacle: true
+  safety_radius_meters: 0.8
+  obstacle_threshold: 255
+  collision_distance: 0.5
+  static_obstacles: []
+
+planner:
+  name: astar
+  allow_diagonal: true
+  heuristic: euclidean
+  auto_adjust_goal: false
+  max_goal_search_radius: 20
+
+robot:
+  start_x: 0.0
+  start_y: 0.0
+  goal_x: 0.0
+  goal_y: 10.0
+
+outputs:
+  planning_figure: outputs/figures/planning_result.png
+  planned_path_csv: outputs/predictions/planned_path.csv
+  metrics_json: outputs/logs/planning_metrics.json
+
+cli:
+  command: >-
+    python scripts/run_planning.py
+    --predictions outputs/predictions/cv_predictions.csv
+    --risk-json reports/vlm_risk/risk_assessment.json
+    --hard-obstacle

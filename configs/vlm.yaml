@@ -1,0 +1,29 @@
+# Stage 7 configuration for VLM risk reasoning.
+vlm:
+  provider: mock
+  api_key_env: VLM_API_KEY
+  model: not_configured
+  temperature: 0.0
+  max_tokens: 512
+
+risk:
+  high_risk_distance: 1.0
+  medium_risk_distance: 2.5
+  fallback_action: stop
+
+risk_labels:
+  - low
+  - medium
+  - high
+
+outputs:
+  risk_reports_dir: reports/vlm_risk
+  risk_json: reports/vlm_risk/risk_assessment.json
+  prompt_txt: reports/vlm_risk/risk_prompt.txt
+
+cli:
+  command: >-
+    python scripts/run_vlm_risk.py
+    --predictions outputs/predictions/cv_predictions.csv
+    --history outputs/predictions/trajectories_bev_filtered.csv
+    --bev-image outputs/figures/bev_trajectories.png

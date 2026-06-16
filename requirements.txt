@@ -1,0 +1,15 @@
+torch
+torchvision
+torchaudio
+ultralytics
+opencv-python
+numpy
+pandas
+matplotlib
+scipy
+scikit-learn
+pyyaml
+tqdm
+rich
+pytest
+ruff

@@ -1,0 +1,52 @@
+# Stage 5 and Stage 6 configuration for trajectory prediction.
+predictor:
+  methods:
+    - constant_velocity
+    - cnn
+    - transformer
+  obs_len: 8
+  pred_len: 12
+  velocity_window: 3
+  timestep_seconds: 0.1
+
+runtime:
+  device_policy: mps_if_available_else_cpu
+  seed: 42
+  batch_size: 32
+  epochs: 20
+  learning_rate: 0.001
+  val_ratio: 0.2
+  split_mode: track_id
+  patience: 0
+
+inputs:
+  trajectories_bev_csv: outputs/predictions/trajectories_bev.csv
+
+outputs:
+  cv_predictions_csv: outputs/predictions/cv_predictions.csv
+  cv_metrics_json: outputs/logs/cv_metrics.json
+  cnn_checkpoint: outputs/predictions/cnn_predictor.pt
+  cnn_last_checkpoint: outputs/predictions/cnn_last_predictor.pt
+  cnn_train_log: outputs/logs/cnn_train_log.jsonl
+  cnn_metrics_json: outputs/logs/cnn_train_metrics.json
+  transformer_checkpoint: outputs/predictions/transformer_predictor.pt
+  transformer_last_checkpoint: outputs/predictions/transformer_last_predictor.pt
+  transformer_train_log: outputs/logs/transformer_train_log.jsonl
+  transformer_metrics_json: outputs/logs/transformer_train_metrics.json
+  prediction_figure: outputs/figures/prediction_examples.png
+
+cli:
+  evaluate_constant_velocity: >-
+    python scripts/evaluate_predictor.py
+    --input outputs/predictions/trajectories_bev.csv
+    --method constant_velocity
+  train_cnn: >-
+    python scripts/train_predictor.py
+    --input outputs/predictions/trajectories_bev.csv
+    --model cnn
+    --split-mode track_id
+  train_transformer: >-
+    python scripts/train_predictor.py
+    --input outputs/predictions/trajectories_bev.csv
+    --model transformer
+    --split-mode track_id
