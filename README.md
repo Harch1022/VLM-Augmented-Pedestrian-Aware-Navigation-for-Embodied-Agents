@@ -13,6 +13,11 @@
 - `final_demo.mp4` 以输入视频为时间基准，记录 FPS、帧数、时长和可读性审计。
 - `metrics.json` 记录 pipeline 配置、VLM 模式、planner 安全状态、视频审计和各阶段输出，便于复现实验。
 
+## Demo 视频
+
+https://github.com/user-attachments/assets/71920258-e432-47f8-98c2-d660fb871627
+
+
 ## 系统流程
 
 ```text
