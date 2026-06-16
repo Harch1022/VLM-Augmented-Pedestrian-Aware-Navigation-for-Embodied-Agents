@@ -2,8 +2,6 @@
 
 面向具身智能动态导航场景的离线视频驱动安全规划原型系统。项目从单个视频输入开始，串联行人检测、多目标跟踪、BEV 映射、短期轨迹预测、VLM 风险评估、动态 costmap、start/goal 安全调整、free-space connected component analysis 和 A* 路径规划，最终生成可审计的 demo 视频与 JSON/CSV 指标。
 
-本项目定位为研究型原型系统 / 求职作品集级 MVP，不是 ROS 或真实机器人闭环部署。
-
 ## 项目亮点
 
 - 完整 video-to-planning pipeline：从输入视频到 `final_demo.mp4` 和 `metrics.json`。
@@ -127,7 +125,7 @@ MPS 兼容性有问题时，可在支持 `--device` 的脚本中使用 `--device
 
 ## Qwen3-VL / 百炼 API 配置
 
-不要把 API key 写入代码、配置文件、README、测试或日志。当前 API client 从环境变量读取 key。
+当前 API client 从环境变量读取 key。
 
 阿里云百炼 / DashScope OpenAI-compatible 配置示例：
 
@@ -549,15 +547,6 @@ grep -R "sk-\|VLM_API_KEY\|api_key" . \
 ruff: All checks passed
 ```
 
-## 重要局限性
-
-- 当前系统是离线视频驱动原型，不是真实机器人闭环部署。
-- 默认 `configs/calibration.yaml` 是 toy calibration。真实物理空间实验必须重新采集标定点。
-- 当前成功 demo 使用 `constant_velocity` predictor。CNN / Transformer 模块已存在，但未作为最终成功 run 的 predictor。
-- hard obstacle 使用预测轨迹的静态聚合，偏保守，可能导致 costmap 被大面积阻塞。
-- 没有接入 ROS / ROS2、真实机器人控制器、定位系统或动力学约束。
-- 尚未做大规模多场景 benchmark；README 中不声称模型准确率、VLM 准确率或通用成功率。
-- VLM 风险解释依赖 API 返回和 prompt 设计，底层安全仍以 planner / collision checker 的结构化结果为准。
 
 ## 后续工作
 
