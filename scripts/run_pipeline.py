@@ -6,11 +6,15 @@ import argparse
 import csv
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 
 class PipelineError(RuntimeError):
@@ -41,9 +45,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--vlm-mode",
-        choices=["mock", "real"],
+        choices=["mock", "api"],
         default="mock",
-        help="VLM client mode. Real mode falls back to mock if no API key is configured.",
+        help="VLM client mode. API failures are recorded and can fall back to mock.",
+    )
+    parser.add_argument(
+        "--vlm-model",
+        default=None,
+        help="VLM model name. Priority: CLI > VLM_MODEL env > configs/vlm.yaml.",
     )
     parser.add_argument("--skip-vlm", action="store_true", help="Skip VLM and use low-risk JSON.")
     parser.add_argument(
@@ -53,10 +62,15 @@ def parse_args() -> argparse.Namespace:
         help="Device for YOLO/deep predictor stages. Auto uses MPS when available.",
     )
     parser.add_argument(
+        "--run-name",
+        default=None,
+        help="Named run directory under outputs/runs/<run_name>/ when --output-dir is omitted.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("outputs/demo_run"),
-        help="Directory for all Stage 9 artifacts.",
+        default=None,
+        help="Directory for all Stage 9 artifacts. Overrides --run-name when provided.",
     )
     parser.add_argument("--detector-model", default="yolov8n.pt", help="YOLO model path/name.")
     parser.add_argument("--obs-len", type=int, default=8, help="Predictor observation length.")
@@ -72,6 +86,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--y-min", type=float, default=None)
     parser.add_argument("--y-max", type=float, default=None)
     parser.add_argument("--safety-radius", type=float, default=None)
+    parser.add_argument(
+        "--hard-obstacle",
+        action="store_true",
+        default=None,
+        help="Treat pedestrian risk cells as hard obstacles in planning.",
+    )
     parser.add_argument("--auto-adjust-goal", action="store_true")
     parser.add_argument("--max-goal-search-radius", type=int, default=None)
     parser.add_argument("--start-x", type=float, default=None)
@@ -121,7 +141,8 @@ def main() -> None:
     )
     logger = logging.getLogger("run_pipeline")
 
-    output_dir = args.output_dir.expanduser()
+    output_dir = resolve_output_dir(run_name=args.run_name, output_dir=args.output_dir)
+    args.output_dir = output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = build_artifact_paths(output_dir)
     stage_results: list[dict[str, Any]] = []
@@ -133,6 +154,17 @@ def main() -> None:
         require_file(repo_root / "configs/vlm.yaml", "VLM config")
         validate_predictor_args(args)
         max_frames = args.max_frames if args.max_frames is not None else args.max_demo_frames
+        planner_config = load_yaml(repo_root / "configs/planner.yaml")
+        vlm_config = load_yaml(repo_root / "configs/vlm.yaml").get("vlm", {})
+        vlm_model = resolve_vlm_model(args=args, vlm_config=vlm_config)
+        pipeline_config = build_pipeline_config(
+            args=args,
+            repo_root=repo_root,
+            output_dir=output_dir,
+            planner_config=planner_config,
+            vlm_model=vlm_model,
+        )
+        write_json(pipeline_config, artifacts["pipeline_config_json"])
 
         logger.info("Running Stage 9 pipeline into %s.", output_dir)
         extract_video_frame(args.video, artifacts["current_frame"], frame_index=0)
@@ -265,11 +297,20 @@ def main() -> None:
                     "reason": "VLM stage skipped by --skip-vlm.",
                     "suggested_action": "move_forward",
                     "critical_pedestrian_ids": [],
+                    "confidence": 0.0,
+                    "vlm_mode_requested": args.vlm_mode,
+                    "vlm_mode_used": "skipped",
+                    "vlm_fallback_reason": None,
                 },
                 artifacts["risk_json"],
             )
+            write_text("VLM skipped by --skip-vlm.", artifacts["vlm_raw_response"])
+            write_json({"skip_vlm": True}, artifacts["vlm_context_json"])
+            write_json(read_json(artifacts["risk_json"]), artifacts["risk_decisions_json"])
             stage_results.append({"name": "vlm_risk", "status": "skipped", "seconds": 0.0})
         else:
+            vlm_mode_used = args.vlm_mode
+            vlm_fallback_reason = None
             vlm_command = [
                 sys.executable,
                 str(repo_root / "scripts/run_vlm_risk.py"),
@@ -281,22 +322,65 @@ def main() -> None:
                 str(artifacts["current_frame"]),
                 "--bev-image",
                 str(artifacts["bev_image"]),
+                "--context-json",
+                str(artifacts["pipeline_config_json"]),
                 "--config",
                 str(repo_root / "configs/vlm.yaml"),
-                "--mode",
+                "--vlm-mode",
                 args.vlm_mode,
+                "--vlm-model",
+                vlm_model,
                 "--output-json",
                 str(artifacts["risk_json"]),
                 "--prompt-output",
                 str(artifacts["risk_prompt"]),
+                "--raw-output",
+                str(artifacts["vlm_raw_response"]),
+                "--context-output",
+                str(artifacts["vlm_context_json"]),
+                "--error-output",
+                str(artifacts["vlm_error_response"]),
             ]
             add_vlm_robot_args(vlm_command, args)
-            run_stage(
-                name="vlm_risk",
-                command=vlm_command,
-                expected_outputs=[artifacts["risk_json"], artifacts["risk_prompt"]],
-                stage_results=stage_results,
-            )
+            try:
+                run_stage(
+                    name="vlm_risk",
+                    command=vlm_command,
+                    expected_outputs=[
+                        artifacts["risk_json"],
+                        artifacts["risk_prompt"],
+                        artifacts["vlm_raw_response"],
+                        artifacts["vlm_context_json"],
+                    ],
+                    stage_results=stage_results,
+                )
+            except PipelineError as exc:
+                if args.vlm_mode != "api":
+                    raise
+                vlm_mode_used = "mock"
+                vlm_fallback_reason = str(exc)
+                logger.warning("API VLM failed; falling back to mock. Reason: %s", exc)
+                fallback_command = [
+                    item if item != "api" else "mock"
+                    for item in vlm_command
+                ]
+                run_stage(
+                    name="vlm_risk_mock_fallback",
+                    command=fallback_command,
+                    expected_outputs=[
+                        artifacts["risk_json"],
+                        artifacts["risk_prompt"],
+                        artifacts["vlm_raw_response"],
+                        artifacts["vlm_context_json"],
+                    ],
+                    stage_results=stage_results,
+                )
+            risk_payload = read_json(artifacts["risk_json"])
+            risk_payload["vlm_mode_requested"] = args.vlm_mode
+            risk_payload["vlm_mode_used"] = vlm_mode_used
+            risk_payload["vlm_fallback_reason"] = vlm_fallback_reason
+            write_json(risk_payload, artifacts["risk_json"])
+            write_json(read_json(artifacts["risk_json"]), artifacts["risk_decisions_json"])
 
         planning_command = [
             sys.executable,
@@ -317,6 +401,8 @@ def main() -> None:
         add_robot_args(planning_command, args)
         if args.safety_radius is not None:
             planning_command.extend(["--safety-radius", str(args.safety_radius)])
+        if args.hard_obstacle:
+            planning_command.append("--hard-obstacle")
         if args.auto_adjust_goal:
             planning_command.append("--auto-adjust-goal")
         if args.max_goal_search_radius is not None:
@@ -386,6 +472,7 @@ def main() -> None:
             video_audit["expected_frames"],
             video_audit["fps_used"],
         )
+        write_json(video_audit, artifacts["video_audit_json"])
 
         metrics = build_pipeline_metrics(
             args=args,
@@ -395,6 +482,7 @@ def main() -> None:
             demo_result=demo_result,
             video_audit=video_audit,
             demo_output=demo_output,
+            pipeline_config=pipeline_config,
         )
         write_json(metrics, artifacts["pipeline_metrics_json"])
         logger.info("Pipeline complete. Demo video: %s", demo_output)
@@ -403,6 +491,104 @@ def main() -> None:
         raise
     except Exception as exc:
         raise PipelineError(f"Pipeline failed: {exc}") from exc
+
+
+def resolve_output_dir(run_name: str | None, output_dir: Path | None) -> Path:
+    """Resolve the pipeline output directory without breaking the legacy default."""
+    if output_dir is not None:
+        return output_dir.expanduser()
+    if run_name:
+        validate_run_name(run_name)
+        return Path("outputs/runs") / run_name
+    return Path("outputs/demo_run")
+
+
+def validate_run_name(run_name: str) -> None:
+    """Validate that a run name is a directory name, not a path."""
+    if not run_name.strip():
+        raise PipelineError("--run-name must not be empty.")
+    run_path = Path(run_name)
+    if run_path.name != run_name or run_name in {".", ".."}:
+        raise PipelineError("--run-name must be a simple directory name without path separators.")
+
+
+def resolve_vlm_model(args: argparse.Namespace, vlm_config: dict[str, Any]) -> str:
+    """Resolve VLM model with CLI > environment > config priority."""
+    return args.vlm_model or os.environ.get("VLM_MODEL") or str(
+        vlm_config.get("model", "qwen3-vl-flash")
+    )
+
+
+def build_pipeline_config(
+    args: argparse.Namespace,
+    repo_root: Path,
+    output_dir: Path,
+    planner_config: dict[str, Any],
+    vlm_model: str,
+) -> dict[str, Any]:
+    """Build a reproducibility config for a named pipeline run."""
+    costmap_config = planner_config.get("costmap", {})
+    safety_radius = args.safety_radius
+    if safety_radius is None:
+        safety_radius = float(
+            costmap_config.get(
+                "safety_radius_meters",
+                costmap_config.get("pedestrian_radius_meters", 0.8),
+            )
+        )
+    hard_obstacle = (
+        bool(args.hard_obstacle)
+        if args.hard_obstacle is not None
+        else bool(costmap_config.get("hard_obstacle", False))
+    )
+    return {
+        "input_video": str(args.video),
+        "calibration": str(args.calibration),
+        "predictor_method": args.predictor,
+        "predictor_checkpoint": None
+        if args.predictor_checkpoint is None
+        else str(args.predictor_checkpoint),
+        "vlm_mode": args.vlm_mode,
+        "vlm_model": vlm_model,
+        "skip_vlm": bool(args.skip_vlm),
+        "safety_radius": safety_radius,
+        "hard_obstacle": hard_obstacle,
+        "auto_adjust_goal": bool(args.auto_adjust_goal),
+        "max_goal_search_radius": args.max_goal_search_radius,
+        "drop_out_of_bounds": bool(args.drop_out_of_bounds),
+        "bounds": {
+            "x_min": args.x_min,
+            "x_max": args.x_max,
+            "y_min": args.y_min,
+            "y_max": args.y_max,
+        },
+        "demo_mode": args.demo_mode,
+        "demo_fps": args.demo_fps,
+        "max_frames": args.max_frames
+        if args.max_frames is not None
+        else args.max_demo_frames,
+        "device": args.device,
+        "run_name": args.run_name,
+        "output_dir": str(output_dir),
+        "timestamp": datetime.now(UTC).isoformat(),
+        "git_commit_hash": get_git_commit_hash(repo_root),
+    }
+
+
+def get_git_commit_hash(repo_root: Path) -> str | None:
+    """Return the current git commit hash when available."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    commit_hash = completed.stdout.strip()
+    return commit_hash or None
 
 
 def build_artifact_paths(output_dir: Path) -> dict[str, Path]:
@@ -422,14 +608,20 @@ def build_artifact_paths(output_dir: Path) -> dict[str, Path]:
         "predictions_csv": output_dir / "predictions.csv",
         "predictor_metrics_json": output_dir / "predictor_metrics.json",
         "prediction_image": output_dir / "prediction_result.png",
-        "risk_json": output_dir / "risk_decisions.json",
-        "risk_prompt": output_dir / "risk_prompt.txt",
+        "risk_json": output_dir / "risk_assessment.json",
+        "risk_decisions_json": output_dir / "risk_decisions.json",
+        "risk_prompt": output_dir / "vlm_prompt.txt",
+        "vlm_raw_response": output_dir / "vlm_raw_response.txt",
+        "vlm_context_json": output_dir / "vlm_context.json",
+        "vlm_error_response": output_dir / "vlm_error_response.txt",
         "planning_image": output_dir / "planning_result.png",
         "planned_path_csv": output_dir / "planned_path.csv",
         "planning_metrics_json": output_dir / "planning_metrics.json",
         "final_demo_video": output_dir / "final_demo.mp4",
         "summary_demo_video": output_dir / "summary_demo.mp4",
         "pipeline_metrics_json": output_dir / "metrics.json",
+        "pipeline_config_json": output_dir / "pipeline_config.json",
+        "video_audit_json": output_dir / "video_audit.json",
     }
 
 
@@ -525,6 +717,7 @@ def build_pipeline_metrics(
     demo_result: dict[str, Any],
     video_audit: dict[str, Any],
     demo_output: Path,
+    pipeline_config: dict[str, Any],
 ) -> dict[str, Any]:
     """Aggregate measured metrics and artifact paths into one JSON payload."""
     planning_metrics = read_json(artifacts["planning_metrics_json"])
@@ -545,6 +738,7 @@ def build_pipeline_metrics(
             if args.max_frames is not None
             else args.max_demo_frames,
             "output_dir": str(args.output_dir),
+            "run_name": args.run_name,
             "prediction_input": str(prediction_input),
             "demo_output": str(demo_output),
         },
@@ -556,10 +750,16 @@ def build_pipeline_metrics(
             "planned_path_points": count_csv_rows(artifacts["planned_path_csv"]),
         },
         "risk_decision": risk_decision,
+        "vlm": {
+            "vlm_mode_requested": risk_decision.get("vlm_mode_requested", args.vlm_mode),
+            "vlm_mode_used": risk_decision.get("vlm_mode_used", args.vlm_mode),
+            "vlm_fallback_reason": risk_decision.get("vlm_fallback_reason"),
+        },
         "predictor_metrics": predictor_metrics,
         "planning_metrics": planning_metrics,
         "bev_audit": bev_audit,
         "video_audit": video_audit,
+        "pipeline_config": pipeline_config,
         "demo_result": demo_result,
         "stages": stage_results,
         "artifacts": {key: str(path) for key, path in artifacts.items()},
@@ -588,11 +788,25 @@ def read_json(json_path: Path) -> dict[str, Any]:
     return json.loads(json_path.expanduser().read_text(encoding="utf-8"))
 
 
+def load_yaml(config_path: Path) -> dict[str, Any]:
+    """Load YAML from disk."""
+    require_file(config_path, "YAML file")
+    loaded = yaml.safe_load(config_path.expanduser().read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def write_json(payload: dict[str, Any], output_path: Path) -> None:
     """Write JSON to disk."""
     output_path = output_path.expanduser()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def write_text(text: str, output_path: Path) -> None:
+    """Write text to disk."""
+    output_path = output_path.expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(text, encoding="utf-8")
 
 
 def tail_text(text: str, max_chars: int = 2000) -> str:

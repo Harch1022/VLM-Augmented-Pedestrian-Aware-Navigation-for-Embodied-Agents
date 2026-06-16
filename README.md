@@ -174,35 +174,140 @@ python scripts/train_predictor.py \
 - `constant_velocity`、`cnn`、`transformer` 可以在同一 split 上公平比较
 - checkpoint 保存 best model，并记录 split、normalizer、模型配置与 early stopping 信息
 
-## Stage 7：VLM 风险判断
+## Stage 7 / Stage 10：VLM 风险判断
 
-默认 mock 模式，不调用真实 API：
+VLM 风险判断现在是可插拔 client：
+
+- `mock`：默认模式，不调用真实 API，适合作为稳定 baseline
+- `api`：OpenAI-compatible HTTP API 模式，从环境变量读取 API key
+- `local`：本地大模型占位，尚未实现
+
+mock 模式：
 
 ```bash
 python scripts/run_vlm_risk.py \
   --predictions outputs/predictions/cv_predictions.csv \
   --history outputs/predictions/trajectories_bev_filtered.csv \
   --bev-image outputs/figures/bev_trajectories.png \
-  --mode mock
+  --vlm-mode mock
 ```
 
 输出：
 
 - `reports/vlm_risk/risk_assessment.json`
-- `reports/vlm_risk/risk_prompt.txt`
+- `reports/vlm_risk/vlm_prompt.txt`
+- `reports/vlm_risk/vlm_raw_response.txt`
+- `reports/vlm_risk/vlm_context.json`
 
-mock client 根据预测行人与机器人路径的几何距离给出：
+dry-run 只生成并打印 prompt，不调用 API：
+
+```bash
+python scripts/run_vlm_risk.py \
+  --predictions outputs/predictions/cv_predictions.csv \
+  --history outputs/predictions/trajectories_bev_filtered.csv \
+  --bev-image outputs/figures/bev_trajectories.png \
+  --vlm-mode api \
+  --dry-run
+```
+
+API 模式需要先设置环境变量。当前实现使用完整 Chat Completions URL，所以请设置 `VLM_API_URL`，不要设置 `VLM_API_BASE_URL`。默认 key 名称来自 `configs/vlm.yaml` 的 `api_key_env`。
+
+阿里云百炼 / DashScope Qwen-VL OpenAI-compatible 示例：
+
+```bash
+export VLM_API_KEY="<YOUR_BAILIAN_API_KEY>"
+export VLM_API_URL="https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+export VLM_MODEL="qwen3-vl-flash"
+```
+
+模型名优先级：
+
+```text
+CLI --vlm-model > 环境变量 VLM_MODEL > configs/vlm.yaml 默认 model
+```
+
+dry-run 查看 prompt，不调用 API：
+
+```bash
+python scripts/run_vlm_risk.py \
+  --vlm-mode api \
+  --vlm-model qwen3-vl-flash \
+  --dry-run \
+  --prompt-output reports/vlm_risk/vlm_prompt.txt \
+  --context-output reports/vlm_risk/vlm_context.json
+```
+
+真实 API 调用示例：
+
+```bash
+python scripts/run_vlm_risk.py \
+  --predictions outputs/predictions/cv_predictions.csv \
+  --history outputs/predictions/trajectories_bev_filtered.csv \
+  --frame-image outputs/runs/demo_mock_cv/current_frame.jpg \
+  --bev-image outputs/runs/demo_mock_cv/bev_result.png \
+  --vlm-mode api \
+  --vlm-model qwen3-vl-flash
+```
+
+如果需要排查 400 Bad Request，先运行最小请求脚本：
+
+```bash
+python scripts/test_vlm_api_minimal.py --text-only --model qwen3-vl-flash
+python scripts/test_vlm_api_minimal.py \
+  --image outputs/runs/demo_mock_cv/current_frame.jpg \
+  --model qwen3-vl-flash
+python scripts/test_vlm_api_minimal.py \
+  --image outputs/runs/demo_mock_cv/current_frame.jpg \
+  --image outputs/runs/demo_mock_cv/bev_result.png \
+  --model qwen3-vl-flash
+```
+
+保存脱敏请求摘要，不保存完整 base64，也不保存 API key：
+
+```bash
+python scripts/run_vlm_risk.py \
+  --predictions outputs/predictions/cv_predictions.csv \
+  --history outputs/predictions/trajectories_bev_filtered.csv \
+  --frame-image outputs/runs/demo_mock_cv/current_frame.jpg \
+  --bev-image outputs/runs/demo_mock_cv/bev_result.png \
+  --vlm-mode api \
+  --vlm-model qwen3-vl-flash \
+  --save-request-payload-debug reports/vlm_risk/vlm_request_debug.json
+```
+
+如果 API 返回 HTTP 400，错误状态码、reason 和 response body 会保存到：
+
+```text
+reports/vlm_risk/vlm_error_response.txt
+```
+
+不要把 API key 写进代码、配置文件、README、日志或输出文件。
+
+检查仓库中是否误写入 key：
+
+```bash
+grep -R "VLM_API_KEY\|api_key\|sk-" . --exclude-dir=.git --exclude-dir=.venv
+```
+
+`risk_assessment.json` 应包含：
 
 ```json
 {
   "risk_level": "low|medium|high",
+  "suggested_action": "move_forward|slow_down|stop|replan|choose_new_goal",
   "reason": "...",
-  "suggested_action": "move_forward|slow_down|stop|turn_left|turn_right",
-  "critical_pedestrian_ids": []
+  "critical_pedestrian_ids": [],
+  "confidence": 0.0
 }
 ```
 
-真实 VLM client 目前是接口占位，不硬编码 API key。没有 API key 时会自动回退到 mock。不要报告 VLM 准确率，除非已经建立真实评估协议并运行实验。
+验证输出：
+
+```bash
+python -m json.tool reports/vlm_risk/risk_assessment.json
+```
+
+不要报告 VLM 准确率，除非已经建立真实评估协议并运行实验。
 
 ## Stage 8：动态 Costmap 与 A* 规划
 
@@ -242,6 +347,23 @@ python scripts/run_pipeline.py \
   --calibration configs/calibration.yaml \
   --predictor constant_velocity \
   --vlm-mode mock \
+  --run-name demo_mock_cv
+```
+
+如果传入 `--run-name demo_mock_cv`，默认输出目录为：
+
+```text
+outputs/runs/demo_mock_cv/
+```
+
+也可以显式指定输出目录，`--output-dir` 会覆盖 `--run-name`：
+
+```bash
+python scripts/run_pipeline.py \
+  --video data/samples/test.mp4 \
+  --calibration configs/calibration.yaml \
+  --predictor constant_velocity \
+  --vlm-mode mock \
   --output-dir outputs/demo_run
 ```
 
@@ -254,7 +376,21 @@ python scripts/run_pipeline.py \
   --predictor constant_velocity \
   --vlm-mode mock \
   --device cpu \
-  --output-dir outputs/demo_run_cpu
+  --run-name demo_mock_cv_cpu
+```
+
+Qwen-VL API full pipeline 示例：
+
+```bash
+python scripts/run_pipeline.py \
+  --video data/samples/test.mp4 \
+  --predictor constant_velocity \
+  --vlm-mode api \
+  --vlm-model qwen3-vl-flash \
+  --hard-obstacle \
+  --safety-radius 0.8 \
+  --auto-adjust-goal \
+  --run-name demo_qwen3_vl_flash
 ```
 
 跳过 VLM 的 smoke test：
@@ -265,7 +401,7 @@ python scripts/run_pipeline.py \
   --calibration configs/calibration.yaml \
   --predictor constant_velocity \
   --skip-vlm \
-  --output-dir outputs/demo_run_skip_vlm
+  --run-name demo_skip_vlm
 ```
 
 输出目录中会包含：
@@ -278,7 +414,13 @@ python scripts/run_pipeline.py \
 - `planning_result.png`
 - `final_demo.mp4`
 - `metrics.json`
-- `risk_decisions.json`
+- `risk_assessment.json`
+- `planning_result.png`
+- `planned_path.csv`
+- `pipeline_config.json`
+- `video_audit.json`
+
+`pipeline_config.json` 会记录输入视频、predictor、VLM 模式、`safety_radius`、hard obstacle 配置、auto-adjust-goal、运行时间戳和当前 git commit hash。`video_audit.json` 会记录输入视频、中间视频和最终 demo 的 FPS、帧数、时长、分辨率与可读性。
 
 final demo 时长规则：
 
@@ -315,7 +457,7 @@ python scripts/inspect_video.py --video outputs/demo_run/final_demo.mp4
 - 方便检查 detection、tracking、BEV、prediction、planning 的系统集成
 - 不声称 VLM 准确率
 
-真实 VLM API 接入应作为后续扩展，并且必须补充隐私、安全、成本和评估协议。
+如果 pipeline 使用 `--vlm-mode api` 且 API 失败，系统会记录 `vlm_fallback_reason` 并回退到 mock，避免静默失败。真实 VLM 结果不会覆盖 mock baseline，除非用户显式传入 `--vlm-mode api`。
 
 ## 测试
 

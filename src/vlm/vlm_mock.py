@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import math
 
-from vlm.prompt_builder import Point2D, RiskReasoningInput
-from vlm.risk_parser import RiskAssessment
+from vlm.schema import Point2D, RiskAssessment, RiskReasoningInput, VLMClientResult
 
 
 class MockVLMRiskClient:
     """Rule-based VLM substitute for local MVP testing."""
+
+    mode_name = "mock"
 
     def __init__(self, high_risk_distance: float = 1.0, medium_risk_distance: float = 2.5) -> None:
         if high_risk_distance < 0.0 or medium_risk_distance < high_risk_distance:
@@ -18,11 +19,19 @@ class MockVLMRiskClient:
         self.high_risk_distance = high_risk_distance
         self.medium_risk_distance = medium_risk_distance
 
-    def assess_risk(self, reasoning_input: RiskReasoningInput, prompt: str | None = None) -> str:
-        """Return strict JSON risk assessment text from deterministic geometric rules."""
+    def assess_risk(
+        self,
+        reasoning_input: RiskReasoningInput,
+        prompt: str | None = None,
+    ) -> VLMClientResult:
+        """Return strict JSON risk assessment from deterministic geometric rules."""
         _ = prompt
         assessment = self.assess_structured(reasoning_input)
-        return json.dumps(assessment.to_dict(), indent=2)
+        return VLMClientResult(
+            raw_response=json.dumps(assessment.to_dict(), indent=2),
+            assessment=assessment,
+            mode_used=self.mode_name,
+        )
 
     def assess_structured(self, reasoning_input: RiskReasoningInput) -> RiskAssessment:
         """Assess risk from predicted pedestrian distance to robot path."""
@@ -45,6 +54,7 @@ class MockVLMRiskClient:
                 reason="No predicted pedestrian trajectories were provided.",
                 suggested_action="move_forward",
                 critical_pedestrian_ids=[],
+                confidence=0.75,
             )
 
         min_distance = min(closest_by_track.values())
@@ -62,6 +72,7 @@ class MockVLMRiskClient:
                 ),
                 suggested_action="stop",
                 critical_pedestrian_ids=sorted(critical_ids),
+                confidence=0.9,
             )
         if min_distance < self.medium_risk_distance:
             return RiskAssessment(
@@ -72,12 +83,14 @@ class MockVLMRiskClient:
                 ),
                 suggested_action="slow_down",
                 critical_pedestrian_ids=sorted(critical_ids),
+                confidence=0.8,
             )
         return RiskAssessment(
             risk_level="low",
             reason=f"Closest predicted pedestrian path is {min_distance:.2f} m from robot route.",
             suggested_action="move_forward",
             critical_pedestrian_ids=[],
+            confidence=0.8,
         )
 
 

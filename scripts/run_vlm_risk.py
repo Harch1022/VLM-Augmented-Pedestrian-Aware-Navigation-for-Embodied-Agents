@@ -1,4 +1,4 @@
-"""Run Stage 7 mock VLM pedestrian navigation risk reasoning."""
+"""Run Stage 10 pluggable VLM pedestrian navigation risk reasoning."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import logging
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -16,11 +17,11 @@ import yaml
 
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for VLM risk reasoning."""
-    parser = argparse.ArgumentParser(description="Run mock VLM risk reasoning.")
+    parser = argparse.ArgumentParser(description="Run VLM risk reasoning.")
     parser.add_argument(
         "--predictions",
         type=Path,
-        required=True,
+        default=None,
         help="Prediction CSV with pred_x/pred_y per track.",
     )
     parser.add_argument(
@@ -29,24 +30,44 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional BEV trajectory CSV for pedestrian history.",
     )
+    parser.add_argument("--frame", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
-        "--frame",
+        "--frame-image",
         type=Path,
         default=None,
         help="Optional current frame image path.",
     )
     parser.add_argument("--bev-image", type=Path, default=None, help="Optional BEV image path.")
+    parser.add_argument(
+        "--context-json",
+        type=Path,
+        default=None,
+        help="Optional planning/pipeline context JSON.",
+    )
     parser.add_argument("--config", type=Path, default=Path("configs/vlm.yaml"))
     parser.add_argument(
         "--mode",
-        choices=["mock", "real"],
+        choices=["mock", "api", "local"],
         default=None,
-        help="Override VLM provider from config. Real mode falls back to mock without an API key.",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--vlm-mode",
+        choices=["mock", "api", "local"],
+        default=None,
+        help="VLM client mode. Defaults to config provider or mock.",
+    )
+    parser.add_argument(
+        "--vlm-model",
+        default=None,
+        help="VLM model name. Priority: CLI > VLM_MODEL env > configs/vlm.yaml.",
     )
     parser.add_argument("--robot-x", type=float, default=0.0)
     parser.add_argument("--robot-y", type=float, default=0.0)
     parser.add_argument("--goal-x", type=float, default=0.0)
     parser.add_argument("--goal-y", type=float, default=10.0)
+    parser.add_argument("--top-k", type=int, default=8)
+    parser.add_argument("--dry-run", action="store_true", help="Print prompt and skip VLM call.")
     parser.add_argument(
         "--output-json",
         type=Path,
@@ -55,7 +76,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--prompt-output",
         type=Path,
-        default=Path("reports/vlm_risk/risk_prompt.txt"),
+        default=Path("reports/vlm_risk/vlm_prompt.txt"),
+    )
+    parser.add_argument(
+        "--raw-output",
+        type=Path,
+        default=Path("reports/vlm_risk/vlm_raw_response.txt"),
+    )
+    parser.add_argument(
+        "--context-output",
+        type=Path,
+        default=Path("reports/vlm_risk/vlm_context.json"),
+    )
+    parser.add_argument(
+        "--error-output",
+        type=Path,
+        default=Path("reports/vlm_risk/vlm_error_response.txt"),
+    )
+    parser.add_argument(
+        "--save-request-payload-debug",
+        type=Path,
+        default=None,
+        help="Write a redacted request debug JSON without API key or full base64 data.",
     )
     return parser.parse_args()
 
@@ -69,8 +111,8 @@ def main() -> None:
     if str(src_path) not in sys.path:
         sys.path.insert(0, str(src_path))
 
-    from vlm.prompt_builder import Point2D, RiskReasoningInput, build_vlm_prompt
-    from vlm.risk_parser import parse_risk_assessment
+    from vlm.prompt_builder import build_vlm_context, build_vlm_prompt
+    from vlm.schema import Point2D, RiskReasoningInput
     from vlm.vlm_client import create_vlm_client
 
     logging.basicConfig(
@@ -82,35 +124,155 @@ def main() -> None:
     config = load_yaml(args.config)
     vlm_config = config.get("vlm", {})
     risk_config = config.get("risk", {})
-    trajectories = build_pedestrian_trajectories(
-        predictions_csv=args.predictions,
-        history_csv=args.history,
+    context_payload = load_json(args.context_json) if args.context_json is not None else {}
+    frame_image = args.frame_image or args.frame
+    trajectories = (
+        build_pedestrian_trajectories(
+            predictions_csv=args.predictions,
+            history_csv=args.history,
+        )
+        if args.predictions is not None
+        else []
+    )
+    planning_context = build_planning_context(
+        context_payload=context_payload,
+        fallback_start=Point2D(args.robot_x, args.robot_y),
+        fallback_goal=Point2D(args.goal_x, args.goal_y),
     )
     reasoning_input = RiskReasoningInput(
-        frame_path=args.frame,
+        frame_path=frame_image,
         bev_image_path=args.bev_image,
-        robot_position=Point2D(args.robot_x, args.robot_y),
-        robot_goal=Point2D(args.goal_x, args.goal_y),
+        robot_position=planning_context.robot_start,
+        robot_goal=planning_context.original_goal,
         pedestrian_trajectories=trajectories,
+        planning_context=planning_context,
+        extra_context=context_payload,
     )
-    prompt = build_vlm_prompt(reasoning_input)
+    prompt = build_vlm_prompt(reasoning_input=reasoning_input, top_k=args.top_k)
+    context = build_vlm_context(reasoning_input=reasoning_input, top_k=args.top_k)
     write_text(prompt, args.prompt_output)
+    write_json(context, args.context_output)
+    provider = args.vlm_mode or args.mode or str(vlm_config.get("provider", "mock"))
+    model = args.vlm_model or os.environ.get("VLM_MODEL") or str(
+        vlm_config.get("model", "qwen3-vl-flash")
+    )
 
+    if args.dry_run:
+        if args.save_request_payload_debug is not None:
+            from vlm.vlm_api import build_request_debug_payload
+
+            debug_payload = build_request_debug_payload(
+                model=model,
+                reasoning_input=reasoning_input,
+                prompt=prompt,
+                temperature=float(vlm_config.get("temperature", 0.0)),
+            )
+            write_json(debug_payload, args.save_request_payload_debug)
+        print(prompt)
+        logger.info("Dry-run enabled; wrote prompt to %s.", args.prompt_output)
+        logger.info("Dry-run enabled; wrote context to %s.", args.context_output)
+        return
+
+    api_url = os.environ.get("VLM_API_URL") or vlm_config.get("api_url")
     client = create_vlm_client(
-        provider=args.mode or str(vlm_config.get("provider", "mock")),
+        provider=provider,
         api_key_env=str(vlm_config.get("api_key_env", "VLM_API_KEY")),
-        model=str(vlm_config.get("model", "not_configured")),
+        model=model,
+        api_url=api_url,
         high_risk_distance=float(risk_config.get("high_risk_distance", 1.0)),
         medium_risk_distance=float(risk_config.get("medium_risk_distance", 2.5)),
-    )
-    response_text = client.assess_risk(reasoning_input=reasoning_input, prompt=prompt)
-    assessment = parse_risk_assessment(
-        response_text,
+        timeout_seconds=float(vlm_config.get("timeout_seconds", 30.0)),
+        max_retries=int(vlm_config.get("max_retries", 2)),
+        temperature=float(vlm_config.get("temperature", 0.0)),
+        max_tokens=int(vlm_config.get("max_tokens", 512)),
         fallback_action=str(risk_config.get("fallback_action", "stop")),
+        error_output_path=args.error_output,
     )
-    write_json(assessment.to_dict(), args.output_json)
+    if args.save_request_payload_debug is not None:
+        if hasattr(client, "write_request_debug_payload"):
+            client.write_request_debug_payload(
+                reasoning_input=reasoning_input,
+                prompt=prompt,
+                output_path=args.save_request_payload_debug,
+            )
+        else:
+            write_json(
+                {
+                    "mode": provider,
+                    "model": model,
+                    "prompt_length": len(prompt),
+                    "message_content_item_types": ["text"],
+                },
+                args.save_request_payload_debug,
+            )
+    result = client.assess_risk(reasoning_input=reasoning_input, prompt=prompt)
+    output_payload = result.to_output_dict()
+    output_payload["vlm_mode_requested"] = provider
+    write_json(output_payload, args.output_json)
+    write_text(result.raw_response, args.raw_output)
     logger.info("Wrote VLM prompt to %s.", args.prompt_output)
-    logger.info("Wrote risk assessment to %s: %s", args.output_json, assessment.to_dict())
+    logger.info("Wrote VLM context to %s.", args.context_output)
+    logger.info("Wrote VLM raw response to %s.", args.raw_output)
+    logger.info("Wrote risk assessment to %s: %s", args.output_json, output_payload)
+
+
+def build_planning_context(
+    context_payload: dict[str, Any],
+    fallback_start: Any,
+    fallback_goal: Any,
+):
+    """Build planning context from optional JSON with CLI fallbacks."""
+    from vlm.schema import PlanningContext
+
+    planning_metrics = context_payload.get("planning_metrics", {})
+    pipeline = context_payload.get("pipeline", {})
+    start = point_from_payload(
+        context_payload.get("robot_start") or pipeline.get("robot_start"),
+        fallback=fallback_start,
+    )
+    original_goal = point_from_payload(
+        context_payload.get("original_goal") or pipeline.get("robot_goal"),
+        fallback=fallback_goal,
+    )
+    adjusted_goal = point_from_payload(
+        planning_metrics.get("adjusted_goal_world") or context_payload.get("adjusted_goal"),
+        fallback=None,
+    )
+    safety_radius = planning_metrics.get("safety_radius", context_payload.get("safety_radius"))
+    return PlanningContext(
+        robot_start=start,
+        original_goal=original_goal,
+        adjusted_goal=adjusted_goal,
+        safety_radius=None if safety_radius is None else float(safety_radius),
+        planner_status=planning_metrics.get("planner_message"),
+        path_found=optional_bool(planning_metrics.get("path_found")),
+        collision_flag=optional_bool(planning_metrics.get("collision_flag")),
+        safe_path_flag=optional_bool(planning_metrics.get("safe_path_flag")),
+        success_flag=optional_bool(planning_metrics.get("success_flag")),
+    )
+
+
+def point_from_payload(payload: Any, fallback: Any) -> Any:
+    """Parse a point from dict/list payload with fallback."""
+    from vlm.schema import Point2D
+
+    if payload is None:
+        return fallback
+    if isinstance(payload, dict):
+        if "x" in payload and "y" in payload:
+            return Point2D(float(payload["x"]), float(payload["y"]))
+        if "world_x" in payload and "world_y" in payload:
+            return Point2D(float(payload["world_x"]), float(payload["world_y"]))
+    if isinstance(payload, list | tuple) and len(payload) >= 2:
+        return Point2D(float(payload[0]), float(payload[1]))
+    return fallback
+
+
+def optional_bool(value: Any) -> bool | None:
+    """Return bool or None for optional context values."""
+    if value is None:
+        return None
+    return bool(value)
 
 
 def load_yaml(config_path: Path) -> dict[str, Any]:
@@ -122,9 +284,18 @@ def load_yaml(config_path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def load_json(json_path: Path) -> dict[str, Any]:
+    """Load JSON config if it exists."""
+    json_path = json_path.expanduser()
+    if not json_path.is_file():
+        raise FileNotFoundError(f"Context JSON does not exist: {json_path}")
+    loaded = json.loads(json_path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def build_pedestrian_trajectories(predictions_csv: Path, history_csv: Path | None):
     """Build pedestrian trajectory objects from prediction and optional history CSVs."""
-    from vlm.prompt_builder import PedestrianTrajectory
+    from vlm.schema import PedestrianTrajectory
 
     prediction_by_track = load_prediction_points(predictions_csv)
     history_by_track = load_history_points(history_csv) if history_csv is not None else {}
@@ -142,7 +313,7 @@ def build_pedestrian_trajectories(predictions_csv: Path, history_csv: Path | Non
 
 def load_prediction_points(predictions_csv: Path) -> dict[int, list]:
     """Load predicted future points grouped by track ID."""
-    from vlm.prompt_builder import Point2D
+    from vlm.schema import Point2D
 
     predictions_csv = predictions_csv.expanduser()
     if not predictions_csv.is_file():
@@ -166,7 +337,7 @@ def load_prediction_points(predictions_csv: Path) -> dict[int, list]:
 
 def load_history_points(history_csv: Path) -> dict[int, list]:
     """Load BEV history points grouped by track ID."""
-    from vlm.prompt_builder import Point2D
+    from vlm.schema import Point2D
 
     history_csv = history_csv.expanduser()
     if not history_csv.is_file():

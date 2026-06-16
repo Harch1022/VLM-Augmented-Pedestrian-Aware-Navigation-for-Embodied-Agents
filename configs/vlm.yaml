@@ -2,9 +2,12 @@
 vlm:
   provider: mock
   api_key_env: VLM_API_KEY
-  model: not_configured
+  api_url: https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
+  model: qwen3-vl-flash
   temperature: 0.0
   max_tokens: 512
+  timeout_seconds: 30.0
+  max_retries: 2
 
 risk:
   high_risk_distance: 1.0
@@ -19,7 +22,9 @@ risk_labels:
 outputs:
   risk_reports_dir: reports/vlm_risk
   risk_json: reports/vlm_risk/risk_assessment.json
-  prompt_txt: reports/vlm_risk/risk_prompt.txt
+  prompt_txt: reports/vlm_risk/vlm_prompt.txt
+  raw_response_txt: reports/vlm_risk/vlm_raw_response.txt
+  context_json: reports/vlm_risk/vlm_context.json
 
 cli:
   command: >-
@@ -27,3 +32,4 @@ cli:
     --predictions outputs/predictions/cv_predictions.csv
     --history outputs/predictions/trajectories_bev_filtered.csv
     --bev-image outputs/figures/bev_trajectories.png
+    --vlm-mode mock
