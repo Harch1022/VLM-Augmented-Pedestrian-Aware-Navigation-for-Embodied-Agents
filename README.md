@@ -1,5 +1,13 @@
 # VLM-Augmented Pedestrian-Aware Navigation for Embodied Agents
 
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-MPS%20%2F%20CPU-EE4C2C?logo=pytorch&logoColor=white)
+![VLM](https://img.shields.io/badge/VLM-Qwen3--VL%20%7C%20Mock-6C63FF)
+![License](https://img.shields.io/badge/License-MIT-green.svg)
+
+> **Overview**: An end-to-end, auditable video-to-planning safety navigation system bridging **perception, prediction, VLM risk reasoning, and motion planning**. Starting from a single video stream, the pipeline runs **YOLO pedestrian detection → Multi-Object Tracking → Homography BEV mapping → short-horizon trajectory prediction (CV / CNN / Transformer) → compact-context Qwen3-VL risk assessment → dynamic hard-obstacle costmap → start/goal safety projection & free-space connected-component diagnostics → A* path planning**, exporting synchronized demo videos and reproducible `metrics.json` audits.
+
+
 面向具身智能动态导航场景的离线视频驱动安全规划原型系统。项目从单个视频输入开始，串联行人检测、多目标跟踪、BEV 映射、短期轨迹预测、VLM 风险评估、动态 costmap、start/goal 安全调整、free-space connected component analysis 和 A* 路径规划，最终生成可审计的 demo 视频与 JSON/CSV 指标。
 
 ## 项目亮点
